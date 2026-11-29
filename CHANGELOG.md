@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed: a signing key that cannot be read is logged
+
+A wrong `EncryptionKey`, or none, cannot decrypt `signing_keys_private`. The list stayed empty and the failure was discarded, so account JWT generation and the publisher failed with nothing in the logs that pointed at the key. Each decrypt or parse failure in the signing key fields is now logged with the field and the record id. What the reader returns is unchanged.
+
 ## v0.5.0
 
 ### Added: device-held keys

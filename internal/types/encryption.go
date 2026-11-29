@@ -99,10 +99,19 @@ func decryptSigningKeys(record *core.Record, key string) ([]SigningKeyPublic, []
 	var pub []SigningKeyPublic
 	var priv []SigningKeyPrivate
 
+	// Every failure below leaves a key list empty, and an empty private list is
+	// fatal (see below). Each failure is logged, so the logs show the cause and
+	// not only the symptom.
+	fail := func(field string, err error) {
+		log.Printf("pb-nats: failed to read %s on record %s (wrong encryption key?): %v", field, record.Id, err)
+	}
+
 	// Public signing keys are never encrypted
 	if val := record.Get("signing_keys"); val != nil {
-		if bytes, err := json.Marshal(val); err == nil {
-			_ = json.Unmarshal(bytes, &pub)
+		if bytes, err := json.Marshal(val); err != nil {
+			fail("signing_keys", err)
+		} else if err := json.Unmarshal(bytes, &pub); err != nil {
+			fail("signing_keys", err)
 		}
 	}
 
@@ -119,18 +128,27 @@ func decryptSigningKeys(record *core.Record, key string) ([]SigningKeyPublic, []
 	// written by EncryptJSONAndSet is a JSON string, an unencrypted key list is a
 	// JSON array.
 	if val := record.Get("signing_keys_private"); val != nil {
-		if raw, err := json.Marshal(val); err == nil {
-			var blob string
-			if err := json.Unmarshal(raw, &blob); err == nil {
-				// JSON string: an "enc::" blob, or plaintext JSON that was stored
-				// as a string. DecryptField passes unprefixed values through.
-				if decrypted, err := DecryptField(blob, key); err == nil && decrypted != "" {
-					_ = json.Unmarshal([]byte(decrypted), &priv)
+		raw, err := json.Marshal(val)
+		if err != nil {
+			fail("signing_keys_private", err)
+			return pub, priv
+		}
+		var blob string
+		if err := json.Unmarshal(raw, &blob); err == nil {
+			// JSON string: an "enc::" blob, or plaintext JSON that was stored
+			// as a string. DecryptField passes unprefixed values through, so
+			// a blob read with no key configured fails in the Unmarshal.
+			decrypted, err := DecryptField(blob, key)
+			if err != nil {
+				fail("signing_keys_private", err)
+			} else if decrypted != "" {
+				if err := json.Unmarshal([]byte(decrypted), &priv); err != nil {
+					fail("signing_keys_private", err)
 				}
-			} else {
-				// JSON array: unencrypted key list.
-				_ = json.Unmarshal(raw, &priv)
 			}
+		} else if err := json.Unmarshal(raw, &priv); err != nil {
+			// JSON array: unencrypted key list.
+			fail("signing_keys_private", err)
 		}
 	}
 

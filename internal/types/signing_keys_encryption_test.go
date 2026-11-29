@@ -1,6 +1,10 @@
 package types
 
 import (
+	"bytes"
+	"log"
+	"os"
+	"strings"
 	"testing"
 
 	"ganigeorgiev.com/pocketbase/pocketbase"
@@ -183,5 +187,55 @@ func TestRecordToAccountModel_EncryptedSigningKeysRoundTrip(t *testing.T) {
 	}
 	if latest.Seed != "SAACCOUNTSIGNINGSEED" {
 		t.Errorf("signing key seed = %q, want %q", latest.Seed, "SAACCOUNTSIGNINGSEED")
+	}
+}
+
+// TestRecordToOperatorModel_WrongKeyIsLogged pins what a wrong encryption key
+// does to the signing keys. It cannot decrypt them, so the list stays empty and
+// the operator cannot sign. That part is unchanged. The failure used to be
+// discarded, which left nothing in the logs that pointed at the key. It must
+// now be logged with the field and the record.
+func TestRecordToOperatorModel_WrongKeyIsLogged(t *testing.T) {
+	app := newTestApp(t)
+	collection := newOperatorCollection(t, app)
+
+	pub, priv := NewSigningKeyPair("OSIGNINGPUB", "PSIGNINGPRIV", "SOSIGNINGSEED")
+	pubJSON, privJSON, err := MarshalSigningKeys([]SigningKeyPublic{pub}, []SigningKeyPrivate{priv})
+	if err != nil {
+		t.Fatalf("marshal signing keys: %v", err)
+	}
+
+	rec := core.NewRecord(collection)
+	rec.Set("name", "wrong-key-operator")
+	rec.Set("public_key", "OIDENTITYPUB")
+	rec.Set("signing_keys", pubJSON)
+	if err := EncryptJSONAndSet(rec, "signing_keys_private", privJSON, testEncryptionKey); err != nil {
+		t.Fatalf("EncryptJSONAndSet: %v", err)
+	}
+	if err := app.Save(rec); err != nil {
+		t.Fatalf("save operator record: %v", err)
+	}
+	fresh, err := app.FindRecordById(SystemOperatorCollectionName, rec.Id)
+	if err != nil {
+		t.Fatalf("reload operator record: %v", err)
+	}
+
+	for _, tc := range []struct{ name, key string }{
+		{"a different key", "fedcba9876543210fedcba9876543210"},
+		{"no key", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			log.SetOutput(&logs)
+			t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+			if latest := RecordToOperatorModel(fresh, tc.key).LatestSigningKey(); latest != nil {
+				t.Fatalf("decoded a signing key with %s: %+v", tc.name, latest)
+			}
+			out := logs.String()
+			if !strings.Contains(out, "signing_keys_private") || !strings.Contains(out, rec.Id) {
+				t.Fatalf("no log line names the field and the record; got %q", out)
+			}
+		})
 	}
 }
