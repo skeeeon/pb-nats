@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.5.1
 
 ### Fixed: a signing key that cannot be read is logged
 
