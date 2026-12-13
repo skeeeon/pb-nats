@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed: NATS libraries updated
+
+nats-server 2.15.3, nats.go 1.56.0, nkeys 0.5.1 and jwt 2.9.1. A consumer gets these as its minimum versions. pb-nats still makes only Ed25519 keys. nkeys 0.5 and jwt 2.9 can make post-quantum (ML-DSA) keys, but pb-nats does not use them yet. The `go` line is now `1.27.0`, which jwt 2.9 requires.
+
 ## v0.5.2
 
 ### Fixed: an account the server refuses as superseded is re-issued
