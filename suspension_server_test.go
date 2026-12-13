@@ -53,7 +53,14 @@ func TestASuspendedAccountStaysOffTheServer(t *testing.T) {
 	}
 	// Registered after TempDir, so it runs first: close the database before the
 	// directory holding it is removed (Windows will not delete an open file).
-	t.Cleanup(func() { _ = app.ResetBootstrapState() })
+	// Shut down the way the app does, through its terminate hook, so pb-nats
+	// stops its queue processor first: closing the database under a running one
+	// panicked about one run in three.
+	t.Cleanup(func() {
+		_ = app.OnTerminate().Trigger(&core.TerminateEvent{App: app}, func(e *core.TerminateEvent) error {
+			return e.App.ResetBootstrapState()
+		})
+	})
 
 	jwtDir := startExportedServer(t, app, port)
 

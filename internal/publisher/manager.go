@@ -25,9 +25,11 @@ type Manager struct {
 	options     pbtypes.Options
 	logger      *utils.Logger
 	connManager *connection.Manager
-	mu          sync.Mutex
+	mu          sync.Mutex // guards the queue records
+	runMu       sync.Mutex // held for a whole ProcessPublishQueue run; Stop waits on it
 	ctx         context.Context
 	cancelCtx   context.CancelFunc
+	done        chan struct{} // closed when processQueuePeriodically returns
 }
 
 // NewManager creates a new account publisher with persistent NATS connection and graceful bootstrap.
@@ -69,16 +71,31 @@ func (p *Manager) Start() error {
 		p.logger.Warning("Failed to revive queued account deletions: %v", err)
 	}
 
-	go p.processQueuePeriodically()
+	p.done = make(chan struct{})
+	go func() {
+		defer close(p.done)
+		p.processQueuePeriodically()
+	}()
 
 	p.logger.Success("NATS account publisher started (bootstrap mode enabled)")
 	return nil
 }
 
 // Stop gracefully shuts down the publisher and closes NATS connection.
+//
+// It returns only once no queue processing is running, because the caller (the
+// app's terminate hook) closes the database next, and a run still reading the
+// queue would dereference a closed connection and panic the process. Cancelling
+// the context is not enough: it stops the next tick, not the one in progress, and
+// the sync hooks' debounce timer starts runs of its own.
 func (p *Manager) Stop() {
 	p.logger.Stop("Stopping NATS account publisher...")
 	p.cancelCtx()
+	if p.done != nil {
+		<-p.done
+	}
+	p.runMu.Lock() // wait out a run the debounce timer started
+	p.runMu.Unlock()
 
 	if p.connManager != nil {
 		if err := p.connManager.Close(); err != nil {
@@ -159,7 +176,31 @@ func (p *Manager) QueueAccountUpdate(accountID, action, publicKey, accountName s
 }
 
 // ProcessPublishQueue processes all queued operations with bootstrap awareness and retry logic.
+//
+// Accounts the server refused as needing a re-issue are re-issued here, after
+// the queue lock (mu) is released: re-issuing saves the account, and the sync
+// hook that save fires queues the upsert, which takes mu. runMu covers the whole
+// run, re-issues included, so Stop cannot let the database close under one.
 func (p *Manager) ProcessPublishQueue() error {
+	p.runMu.Lock()
+	defer p.runMu.Unlock()
+	if p.ctx.Err() != nil {
+		return nil // stopped (see Stop); the queue is processed at next start
+	}
+
+	reissue, err := p.processQueue()
+	for _, accountID := range reissue {
+		if p.ctx.Err() != nil {
+			break // stopping: the database is about to close
+		}
+		p.reissueAccount(accountID)
+	}
+	return err
+}
+
+// processQueue runs every pending queue record and returns the accounts the
+// server told us to re-issue.
+func (p *Manager) processQueue() ([]string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -169,28 +210,32 @@ func (p *Manager) ProcessPublishQueue() error {
 			dbx.HashExp{"failed_at": ""},
 		))
 	if err != nil {
-		return utils.WrapError(err, "failed to retrieve publish queue records")
+		return nil, utils.WrapError(err, "failed to retrieve publish queue records")
 	}
 
 	if len(records) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	isBootstrapping := p.connManager.IsBootstrapping()
 	if isBootstrapping {
 		p.logger.Info("Bootstrap mode: %d operations queued, waiting for NATS connection", len(records))
-		return nil
+		return nil, nil
 	}
 
 	p.logger.Process("Processing %d queued publish operations...", len(records))
 
 	processed := 0
 	failed := 0
+	var reissue []string
 
 	for _, record := range records {
 		if err := p.processQueueRecord(record); err != nil {
 			failed++
 			p.logger.Warning("Failed to process queue record %s: %v", record.Id, err)
+			if mustReissue(err) {
+				reissue = append(reissue, record.GetString("account_id"))
+			}
 		} else {
 			processed++
 		}
@@ -200,7 +245,41 @@ func (p *Manager) ProcessPublishQueue() error {
 		p.logger.Success("Queue processing complete: %d processed, %d failed", processed, failed)
 	}
 
-	return nil
+	return reissue, nil
+}
+
+// mustReissue reports whether the server refused an account JWT because a later
+// one, or a later delete, is already on record. Resending the same JWT can never
+// succeed then: only a JWT issued after it can.
+//
+// nats-server (from the post-quantum release on) keeps a delete as a signed
+// tombstone and refuses any account JWT issued at or before it ("jwt was deleted,
+// it must be re-issued"). JWT issue times are whole seconds, so an account
+// reactivated in the same second its delete went out is refused, and so is
+// every retry and every boot-time reconcile, since they all resend the stored
+// JWT. The account would be active here and absent from NATS until someone
+// edited it. The same server refuses a JWT older than the one it holds ("jwt is
+// older than the stored jwt, it must be re-issued"), which a database restored
+// from a backup produces. Both messages end the same way, and so does the fix.
+func mustReissue(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "must be re-issued")
+}
+
+// reissueAccount saves the account unchanged. The account update hook signs a
+// fresh JWT on every save, and its after-update hook queues the upsert, so the
+// next attempt sends a JWT issued now. Run without p.mu held (see
+// ProcessPublishQueue). An account that is gone or inactive is left alone: the
+// queue removes it rather than publishing it.
+func (p *Manager) reissueAccount(accountID string) {
+	account, err := p.app.FindRecordById(p.options.AccountCollectionName, accountID)
+	if err != nil || !account.GetBool("active") {
+		return
+	}
+	if err := p.app.Save(account); err != nil {
+		p.logger.Warning("Failed to re-issue account %s: %v", account.GetString("name"), err)
+		return
+	}
+	p.logger.Info("Re-issued the JWT for account %s, which NATS refused as superseded", account.GetString("name"))
 }
 
 // CleanupFailedRecords removes old failed records to prevent unbounded queue growth.

@@ -78,3 +78,32 @@ func TestCheckClaimsResponse(t *testing.T) {
 		})
 	}
 }
+
+// The server's own refusal texts, as checkClaimsResponse and publishAccountJWT
+// wrap them. Only the two that a fresh JWT cures may trigger a re-issue: a delete
+// the server ignored because the account was re-issued after it, and an ordinary
+// validation failure, must not.
+func TestMustReissue(t *testing.T) {
+	refuse := func(description string) error {
+		_, err := checkClaimsResponse([]byte(`{"error":{"code":500,"description":"` + description + `"}}`))
+		return err
+	}
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"deleted after the JWT was issued", refuse("jwt update resulted in error - jwt was deleted, it must be re-issued"), true},
+		{"older than the stored JWT", refuse("jwt update resulted in error - jwt is older than the stored jwt, it must be re-issued"), true},
+		{"delete ignored after a re-issue", refuse("jwt was re-issued after the delete"), false},
+		{"validation failure", refuse("jwt validation failed - invalid signature"), false},
+		{"no error", nil, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := mustReissue(tt.err); got != tt.want {
+				t.Fatalf("mustReissue(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
+	}
+}
