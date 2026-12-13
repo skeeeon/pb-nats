@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.5.2
+
+### Fixed: an account the server refuses as superseded is re-issued
+
+From its post-quantum release on (2.15.4, not yet released), nats-server keeps an account delete as a signed tombstone. It refuses any account JWT issued at or before that tombstone, and any JWT older than the one it already holds. Both replies end "it must be re-issued". A JWT's issue time is in whole seconds, so an account reactivated in the same second as its delete was refused forever. Every retry and every boot reconcile resent the stored JWT, which left the account active in the database and missing from NATS. The queue now saves such an account unchanged, so a fresh JWT is signed and sent on the next attempt. A database restored from a backup gets the same refusal, and the same fix.
+
+### Fixed: stopping the publisher waits for a queue run in progress
+
+The terminate hook closes the database right after it stops the publisher. A queue run still in progress then read a closed database and panicked the process. `Stop` now returns only after the queue goroutine and any run the debounce timer started have finished. `TestASuspendedAccountStaysOffTheServer` hit this about one run in three.
+
 ## v0.5.1
 
 ### Fixed: a signing key that cannot be read is logged
