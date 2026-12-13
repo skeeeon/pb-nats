@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.5.3
 
 ### Changed: NATS libraries updated
 
