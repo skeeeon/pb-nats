@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed: nats-server 2.15.4
+
+The first release with post-quantum keys and signed delete tombstones, so `TestASuspendedAccountStaysOffTheServer` now covers the v0.5.2 re-issue path: the server refuses an account reactivated in the same second as its delete, and pb-nats re-issues it. A consumer gets 2.15.4 as its minimum version.
+
 ## v0.5.3
 
 ### Changed: NATS libraries updated
