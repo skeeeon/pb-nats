@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.5.4
 
 ### Changed: nats-server 2.15.4
 
