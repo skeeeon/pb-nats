@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added: Synadia Cloud as the NATS backend
+
+Set `Options.Synadia` (a system ID and an API token) and pb-nats creates accounts at Synadia Cloud instead of running its own operator over `$SYS`. Users, roles, credentials and device-held keys use the same code in both. See "Hosted NATS" in the README. This replaces pb-synadia.
+
+- **Without the setting nothing changes**, except three new text fields: `synadia_account_id` and `synadia_key_group_id` on accounts (hidden, and refused in a write), and `synadia_account_id` on the publish queue. A host that defines `nats_accounts` in its own schema should add the first two there too.
+- **An install cannot switch backends.** pb-nats refuses to start when the stored accounts belong to the other one.
+- **Hosted does not support** account exports and imports, signing key changes, or `nats export`. Each is refused with `ErrNotSupportedHosted`.
+- **`CommandOptions.Synadia`** must match `Options.Synadia`.
+
 ## v0.5.4
 
 ### Changed: nats-server 2.15.4

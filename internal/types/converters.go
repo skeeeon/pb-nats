@@ -65,6 +65,8 @@ func RecordToAccountModel(record *core.Record, encryptionKey ...string) *Account
 		Seed:                      decryptString(record, "seed", key),
 		JWT:                       record.GetString("jwt"),
 		Active:                    record.GetBool("active"),
+		SynadiaAccountID:          record.GetString("synadia_account_id"),
+		SynadiaKeyGroupID:         record.GetString("synadia_key_group_id"),
 		MaxConnections:            int64(record.GetInt("max_connections")),
 		MaxSubscriptions:          int64(record.GetInt("max_subscriptions")),
 		MaxData:                   int64(record.GetInt("max_data")),

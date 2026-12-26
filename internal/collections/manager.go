@@ -74,6 +74,9 @@ func (cm *Manager) InitializeCollections() error {
 	if err := cm.ensureAccountRevocationsField(); err != nil {
 		return fmt.Errorf("failed to ensure account revocations field: %w", err)
 	}
+	if err := cm.ensureAccountSynadiaFields(); err != nil {
+		return fmt.Errorf("failed to ensure account Synadia fields: %w", err)
+	}
 	if err := cm.createExportsCollection(); err != nil {
 		return fmt.Errorf("failed to create exports collection: %w", err)
 	}
@@ -164,6 +167,7 @@ func (cm *Manager) createAccountsCollection() error {
 	collection.Fields.Add(&core.BoolField{Name: "rotate_keys"})
 	collection.Fields.Add(&core.BoolField{Name: "add_signing_key"})
 	collection.Fields.Add(&core.TextField{Name: "remove_signing_key", Max: 200})
+	collection.Fields.Add(synadiaFields()...)
 
 	// Account-level limits (-1 = unlimited, 0 = a limit of zero, positive = limit).
 	// No default: a record saved without them stores 0, which admits no client.
@@ -512,6 +516,7 @@ func (cm *Manager) createPublishQueueCollection() error {
 	collection.Fields.Add(&core.TextField{Name: "account_id", Required: true, Max: 200})
 	collection.Fields.Add(&core.TextField{Name: "account_public_key", Max: 200})
 	collection.Fields.Add(&core.TextField{Name: "account_name", Max: 200})
+	collection.Fields.Add(&core.TextField{Name: "synadia_account_id", Max: 200})
 	collection.Fields.Add(&core.SelectField{
 		Name: "action", Required: true, MaxSelect: 1,
 		Values: []string{pbtypes.PublishActionUpsert, pbtypes.PublishActionDelete},
@@ -557,6 +562,11 @@ func (cm *Manager) ensurePublishQueueFields() error {
 	}
 	if collection.Fields.GetByName("account_name") == nil {
 		collection.Fields.Add(&core.TextField{Name: "account_name", Max: 200})
+		changed = true
+	}
+
+	if collection.Fields.GetByName("synadia_account_id") == nil {
+		collection.Fields.Add(&core.TextField{Name: "synadia_account_id", Max: 200})
 		changed = true
 	}
 
@@ -681,6 +691,34 @@ func (cm *Manager) ensureAccountRevocationsField() error {
 		changed = true
 	}
 
+	if !changed {
+		return nil
+	}
+	return cm.app.Save(collection)
+}
+
+// synadiaFields name an account at Synadia Cloud. Empty on a self-operated install.
+func synadiaFields() []core.Field {
+	return []core.Field{
+		&core.TextField{Name: "synadia_account_id", Max: 200, Hidden: true},
+		&core.TextField{Name: "synadia_key_group_id", Max: 200, Hidden: true},
+	}
+}
+
+// ensureAccountSynadiaFields adds them to accounts collections created before
+// hosted NATS was supported.
+func (cm *Manager) ensureAccountSynadiaFields() error {
+	collection, err := cm.app.FindCollectionByNameOrId(cm.options.AccountCollectionName)
+	if err != nil {
+		return nil // Collection doesn't exist yet; createAccountsCollection will handle it
+	}
+	changed := false
+	for _, field := range synadiaFields() {
+		if collection.Fields.GetByName(field.GetName()) == nil {
+			collection.Fields.Add(field)
+			changed = true
+		}
+	}
 	if !changed {
 		return nil
 	}

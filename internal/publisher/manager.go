@@ -3,8 +3,11 @@ package publisher
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +18,7 @@ import (
 	jwt "github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nkeys"
 	"github.com/skeeeon/pb-nats/internal/connection"
+	"github.com/skeeeon/pb-nats/internal/synadia"
 	pbtypes "github.com/skeeeon/pb-nats/internal/types"
 	"github.com/skeeeon/pb-nats/internal/utils"
 )
@@ -25,8 +29,9 @@ type Manager struct {
 	options     pbtypes.Options
 	logger      *utils.Logger
 	connManager *connection.Manager
-	mu          sync.Mutex // guards the queue records
-	runMu       sync.Mutex // held for a whole ProcessPublishQueue run; Stop waits on it
+	synadia     *synadia.Client // set when Synadia Cloud hosts NATS; connManager is then never started
+	mu          sync.Mutex      // guards the queue records
+	runMu       sync.Mutex      // held for a whole ProcessPublishQueue run; Stop waits on it
 	ctx         context.Context
 	cancelCtx   context.CancelFunc
 	done        chan struct{} // closed when processQueuePeriodically returns
@@ -50,6 +55,7 @@ func NewManager(app *pocketbase.PocketBase, options pbtypes.Options) *Manager {
 		options:     options,
 		logger:      logger,
 		connManager: connManager,
+		synadia:     synadia.New(options.Synadia),
 		ctx:         ctx,
 		cancelCtx:   cancel,
 	}
@@ -59,7 +65,9 @@ func NewManager(app *pocketbase.PocketBase, options pbtypes.Options) *Manager {
 func (p *Manager) Start() error {
 	p.logger.Start("Starting NATS account publisher with graceful bootstrap...")
 
-	if err := p.initializeBootstrapConnection(); err != nil {
+	if p.synadia != nil {
+		p.logger.Info("Synadia Cloud hosts NATS: no $SYS connection")
+	} else if err := p.initializeBootstrapConnection(); err != nil {
 		p.logger.Warning("NATS connection not available during startup (bootstrap mode): %v", err)
 		p.logger.Info("Publisher will continue operating - connection will be established when NATS becomes available")
 	}
@@ -121,14 +129,17 @@ func (p *Manager) PublishAccount(account *pbtypes.AccountRecord) error {
 // Called when the system user's JWT is regenerated so the persistent NATS connection
 // doesn't keep authenticating with a stale JWT.
 func (p *Manager) UpdateCredentials(jwt, seed string) error {
+	if p.synadia != nil {
+		return nil // there is no $SYS connection
+	}
 	return p.connManager.UpdateCredentials(jwt, seed)
 }
 
 // QueueAccountUpdate adds an account operation to the reliable publish queue.
-// publicKey and accountName are snapshots stored on the queue record so delete
+// publicKey, accountName and synadiaAccountID are snapshots stored on the queue record so delete
 // operations can be published after the account record is gone; pass empty
 // strings for upserts (the account is looked up at processing time).
-func (p *Manager) QueueAccountUpdate(accountID, action, publicKey, accountName string) error {
+func (p *Manager) QueueAccountUpdate(accountID, action, publicKey, accountName, synadiaAccountID string) error {
 	if err := utils.ValidateRequired(accountID, "account ID"); err != nil {
 		return utils.WrapError(err, "queue account update validation failed")
 	}
@@ -159,6 +170,7 @@ func (p *Manager) QueueAccountUpdate(accountID, action, publicKey, accountName s
 		if publicKey != "" {
 			record.Set("account_public_key", publicKey)
 			record.Set("account_name", accountName)
+			record.Set("synadia_account_id", synadiaAccountID)
 		}
 
 		if err := p.app.Save(record); err != nil {
@@ -166,13 +178,24 @@ func (p *Manager) QueueAccountUpdate(accountID, action, publicKey, accountName s
 		}
 		p.logger.Info("Updated queue record for account %s: action=%s", accountID, action)
 	} else {
-		if err := p.createQueueRecord(accountID, action, publicKey, accountName); err != nil {
+		if err := p.createQueueRecord(p.app, accountID, action, publicKey, accountName, synadiaAccountID); err != nil {
 			return utils.WrapErrorf(err, "failed to create queue record for account %s", accountID)
 		}
 		p.logger.Info("Created queue record for account %s: action=%s", accountID, action)
 	}
 
 	return nil
+}
+
+// QueueHostedDelete queues the delete of an account at Synadia inside the
+// transaction that deletes its row, so a crash cannot lose it: once the row is
+// gone, this is the only record of the Synadia id.
+//
+// It adds a row and does not take mu. A queue run holds mu during API calls and
+// needs the database's write lock, which this transaction holds.
+func (p *Manager) QueueHostedDelete(tx core.App, account *core.Record) error {
+	return p.createQueueRecord(tx, account.Id, pbtypes.PublishActionDelete,
+		account.GetString("public_key"), account.GetString("name"), account.GetString("synadia_account_id"))
 }
 
 // ProcessPublishQueue processes all queued operations with bootstrap awareness and retry logic.
@@ -217,8 +240,13 @@ func (p *Manager) processQueue() ([]string, error) {
 		return nil, nil
 	}
 
-	isBootstrapping := p.connManager.IsBootstrapping()
-	if isBootstrapping {
+	if p.synadia != nil {
+		// Oldest attempt first. A run stops when Synadia does not answer, so this
+		// keeps one account it cannot serve from blocking the others.
+		sort.SliceStable(records, func(i, j int) bool {
+			return records[i].GetDateTime("updated").Before(records[j].GetDateTime("updated"))
+		})
+	} else if p.connManager.IsBootstrapping() {
 		p.logger.Info("Bootstrap mode: %d operations queued, waiting for NATS connection", len(records))
 		return nil, nil
 	}
@@ -235,6 +263,12 @@ func (p *Manager) processQueue() ([]string, error) {
 			p.logger.Warning("Failed to process queue record %s: %v", record.Id, err)
 			if mustReissue(err) {
 				reissue = append(reissue, record.GetString("account_id"))
+			}
+			if synadia.IsUnavailable(err) {
+				// Each further record would wait for its own timeout, and saves
+				// that queue a change wait for this run.
+				p.logger.Info("Synadia Cloud is not available, trying again later")
+				break
 			}
 		} else {
 			processed++
@@ -439,8 +473,10 @@ func (p *Manager) processQueueRecord(record *core.Record) error {
 	var processErr error
 	var accountLabel string
 
-	switch action {
-	case pbtypes.PublishActionUpsert:
+	switch {
+	case p.synadia != nil:
+		accountLabel, processErr = p.syncToSynadia(record)
+	case action == pbtypes.PublishActionUpsert:
 		account, err := p.app.FindRecordById(p.options.AccountCollectionName, accountID)
 		if err != nil {
 			p.logger.Delete("Account %s not found, removing queue record", accountID)
@@ -461,7 +497,7 @@ func (p *Manager) processQueueRecord(record *core.Record) error {
 		} else {
 			processErr = p.PublishAccount(accountRecord)
 		}
-	case pbtypes.PublishActionDelete:
+	case action == pbtypes.PublishActionDelete:
 		// Deletes use the snapshot taken at enqueue time - the account record
 		// no longer exists by the time the queue is processed.
 		publicKey := record.GetString("account_public_key")
@@ -489,7 +525,11 @@ func (p *Manager) processQueueRecord(record *core.Record) error {
 			return nil
 		}
 
-		record.Set("attempts", attempts+1)
+		// An outage does not use up attempts: a revocation given up on would leave
+		// the user connected.
+		if !synadia.IsUnavailable(processErr) {
+			record.Set("attempts", attempts+1)
+		}
 		record.Set("message", utils.TruncateString(processErr.Error(), 500))
 		if err := p.app.Save(record); err != nil {
 			return utils.WrapError(err, "failed to update queue record with error")
@@ -499,6 +539,37 @@ func (p *Manager) processQueueRecord(record *core.Record) error {
 
 	p.logger.Success("Successfully processed %s for account %s", action, accountLabel)
 	return p.app.Delete(record)
+}
+
+// syncToSynadia makes one account at Synadia match its record here. The record's
+// state decides, not the queued action: a missing record is a deleted account.
+func (p *Manager) syncToSynadia(queued *core.Record) (label string, err error) {
+	account, err := p.app.FindRecordById(p.options.AccountCollectionName, queued.GetString("account_id"))
+	switch {
+	case err == nil:
+		model := pbtypes.RecordToAccountModel(account, p.options.EncryptionKey)
+		if model.SynadiaAccountID == "" {
+			return model.Name, nil // the system account, which exists only here
+		}
+		revocations, err := model.GetRevocations()
+		if err != nil {
+			return model.Name, utils.WrapError(err, "failed to read the revocation list")
+		}
+		return model.Name, p.synadia.SyncAccount(p.ctx, model.SynadiaAccountID, model.SynadiaKeyGroupID, model.Active, revocations)
+
+	case !errors.Is(err, sql.ErrNoRows):
+		// Not proof that the record is gone. Deleting at Synadia destroys the
+		// tenant's streams, so never guess.
+		return "", utils.WrapError(err, "failed to look up the account")
+
+	default:
+		label = queued.GetString("account_name")
+		id := queued.GetString("synadia_account_id")
+		if id == "" {
+			return label, nil // a change queued just before the delete; its own row follows
+		}
+		return label, p.synadia.DeleteAccount(p.ctx, id)
+	}
 }
 
 // claimsResponse mirrors the NATS server's ServerAPIClaimUpdateResponse, the reply
@@ -612,8 +683,8 @@ func (p *Manager) removeAccountJWT(accountPublicKey, accountName string) error {
 }
 
 // createQueueRecord creates a new queue record for account operation.
-func (p *Manager) createQueueRecord(accountID, action, publicKey, accountName string) error {
-	collection, err := p.app.FindCollectionByNameOrId(pbtypes.PublishQueueCollectionName)
+func (p *Manager) createQueueRecord(app core.App, accountID, action, publicKey, accountName, synadiaAccountID string) error {
+	collection, err := app.FindCollectionByNameOrId(pbtypes.PublishQueueCollectionName)
 	if err != nil {
 		return utils.WrapError(err, "failed to find publish queue collection")
 	}
@@ -622,12 +693,13 @@ func (p *Manager) createQueueRecord(accountID, action, publicKey, accountName st
 	record.Set("account_id", accountID)
 	record.Set("account_public_key", publicKey)
 	record.Set("account_name", accountName)
+	record.Set("synadia_account_id", synadiaAccountID)
 	record.Set("action", action)
 	record.Set("attempts", 0)
 	record.Set("message", "")
 	record.Set("failed_at", "")
 
-	if err := p.app.Save(record); err != nil {
+	if err := app.Save(record); err != nil {
 		return utils.WrapError(err, "failed to save queue record")
 	}
 

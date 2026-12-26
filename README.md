@@ -16,6 +16,7 @@ A Go library for extending [PocketBase](https://pocketbase.io/) for managing [NA
 - **Startup Reconciliation**: Republishes every active account, so a lost or rebuilt NATS resolver recovers on its own
 - **Reversible Suspend and Credential Rotation**: `active` withdraws an account or user from NATS; `revoke` rotates leaked user credentials
 - **Optional At-Rest Encryption**: AES-256-GCM encryption of sensitive fields using PocketBase's built-in security helpers
+- **Synadia Cloud as the Backend**: optional, for running without your own NATS servers (see [Hosted NATS](#hosted-nats-synadia-cloud))
 - **Response Permissions**: Request-reply pattern support with configurable limits
 - **Locked-Down Defaults**: All collection API rules default to `nil` — consuming apps explicitly grant access
 
@@ -255,6 +256,8 @@ Each account is an isolation boundary in NATS. Users within an account cannot se
 | `add_signing_key` | Bool | | Trigger: append new signing key |
 | `remove_signing_key` | Text | | Trigger: remove key by public key string |
 | `rotate_keys` | Bool | | Trigger: emergency rotation (purge all, generate new) |
+| `synadia_account_id` | Text | Yes | Hosted NATS only: the account at Synadia Cloud. Set by pb-nats, never writable |
+| `synadia_key_group_id` | Text | Yes | Hosted NATS only: its signing key group. Set by pb-nats, never writable |
 | `max_connections` | Number | | Max concurrent connections in the account (-1=unlimited, 0=no client can connect) |
 | `max_subscriptions` | Number | | Max subscriptions per connection (-1=unlimited, 0=every client disconnected at connect) |
 | `max_data` | Number | | Not enforced by nats-server (0 and -1 behave the same) |
@@ -759,6 +762,36 @@ options.EventFilter = func(collection, event string) bool {
     return true // process all events
 }
 ```
+
+### Hosted NATS (Synadia Cloud)
+
+Set a system ID and an API token, and Synadia Cloud runs the NATS servers. pb-nats then has no `$SYS` connection and changes accounts through Synadia's API.
+
+```go
+options.Synadia = pbnats.SynadiaOptions{
+    SystemID: os.Getenv("SYNADIA_SYSTEM_ID"),
+    APIToken: os.Getenv("SYNADIA_API_TOKEN"), // controls your whole Synadia team: keep it secret
+}
+```
+
+Users, roles, permissions, credentials and device-held keys work exactly as they do on your own servers, because pb-nats signs the users itself either way. What differs is the account:
+
+| | Your own servers | Hosted |
+|---|---|---|
+| Create an account | keys made here | made at Synadia during the save. If Synadia refuses, for example because the plan is full, the save fails with its message |
+| Revoke a user | account JWT published | one API call |
+| `active: false` | account withdrawn | signing key disabled: everyone is disconnected, and the same credentials work again afterwards |
+| Rename an account | new name published | not sent: Synadia keeps the first name |
+| Delete an account | account withdrawn | **the account and its streams are deleted at Synadia** |
+| Account limits | the `max_*` fields | set by your Synadia plan. The `max_*` fields apply only to the JWT that a leaf node preloads |
+
+- **The backend is chosen for the whole install, before the first account.** pb-nats refuses to start (`ErrBackendMismatch`) when the stored accounts belong to the other one.
+- **Not supported** (`ErrNotSupportedHosted`): account exports and imports, adding, removing or rotating account signing keys, and `nats export`.
+- **`jwt` on an account is signed by this install's own operator** and is never sent to Synadia. Give it to a leaf node that trusts that operator. It names the same account and signing key, so the same users work on both sides.
+- **While Synadia does not answer**, no account can be created. Revocations and suspensions wait in the queue without using up attempts. Users in existing accounts can still be created.
+- **Every stream and bucket needs a maximum size.** Synadia refuses one without `max_bytes`.
+- **Do not create an account inside a transaction**: the API calls would hold the database's write lock.
+- `pbnats.CheckSynadia(ctx, options.Synadia)` checks the API and the token, for a health check.
 
 ### CLI Command Options
 

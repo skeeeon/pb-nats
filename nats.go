@@ -3,6 +3,7 @@
 package pbnats
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"github.com/skeeeon/pb-nats/internal/jwt"
 	"github.com/skeeeon/pb-nats/internal/nkey"
 	"github.com/skeeeon/pb-nats/internal/publisher"
+	"github.com/skeeeon/pb-nats/internal/synadia"
 	"github.com/skeeeon/pb-nats/internal/sync"
 	pbtypes "github.com/skeeeon/pb-nats/internal/types"
 	"github.com/skeeeon/pb-nats/internal/utils"
@@ -30,6 +32,7 @@ type AccountExportRecord = pbtypes.AccountExportRecord
 type AccountImportRecord = pbtypes.AccountImportRecord
 type RetryConfig = pbtypes.RetryConfig
 type TimeoutConfig = pbtypes.TimeoutConfig
+type SynadiaOptions = pbtypes.SynadiaOptions
 
 // Re-export constants for external use
 const (
@@ -86,9 +89,13 @@ func Setup(app *pocketbase.PocketBase, options Options) error {
 	logger.Info("   User collection: %s", options.UserCollectionName)
 	logger.Info("   Role collection: %s", options.RoleCollectionName)
 	logger.Info("   Account collection: %s", options.AccountCollectionName)
-	logger.Info("   Primary NATS server: %s", options.NATSServerURL)
-	if len(options.BackupNATSServerURLs) > 0 {
-		logger.Info("   Backup NATS servers: %v", options.BackupNATSServerURLs)
+	if options.Synadia.Enabled() {
+		logger.Info("   NATS hosted by Synadia Cloud, system %s", options.Synadia.SystemID)
+	} else {
+		logger.Info("   Primary NATS server: %s", options.NATSServerURL)
+		if len(options.BackupNATSServerURLs) > 0 {
+			logger.Info("   Backup NATS servers: %v", options.BackupNATSServerURLs)
+		}
 	}
 	logger.Info("   Operator: %s", options.OperatorName)
 
@@ -122,6 +129,10 @@ func initializeComponents(app *pocketbase.PocketBase, options Options, logger *u
 		return utils.WrapError(err, "failed to initialize system components")
 	}
 	logger.Success("   System components initialized")
+
+	if err := checkBackend(app, options, sysAccountID); err != nil {
+		return err
+	}
 
 	checkOperatorSigningKeySeparation(app, options, logger)
 
@@ -163,6 +174,41 @@ func initializeComponents(app *pocketbase.PocketBase, options Options, logger *u
 	}
 
 	return nil
+}
+
+// checkBackend refuses to start when the stored accounts belong to the other
+// backend. Self-operated accounts do not exist at Synadia, and a Synadia account's
+// JWT, signed by our operator, must not be published as if it were ours.
+func checkBackend(app *pocketbase.PocketBase, options Options, sysAccountID string) error {
+	accounts, err := app.FindAllRecords(options.AccountCollectionName)
+	if err != nil {
+		return utils.WrapError(err, "failed to read accounts")
+	}
+	for _, account := range accounts {
+		if account.Id == sysAccountID {
+			continue
+		}
+		hosted := account.GetString("synadia_account_id") != ""
+		switch {
+		case hosted && !options.Synadia.Enabled():
+			return fmt.Errorf("account %q was created at Synadia Cloud, but the Synadia system ID and API token are not set: %w",
+				account.GetString("name"), ErrBackendMismatch)
+		case !hosted && options.Synadia.Enabled():
+			return fmt.Errorf("account %q was created with this install's own operator, but Synadia Cloud is configured: %w",
+				account.GetString("name"), ErrBackendMismatch)
+		}
+	}
+	return nil
+}
+
+// CheckSynadia reports whether Synadia Cloud answers and accepts the token. It is
+// for a consumer's health check: pb-nats itself starts without an answer.
+func CheckSynadia(ctx context.Context, options SynadiaOptions) error {
+	client := synadia.New(options)
+	if client == nil {
+		return fmt.Errorf("the Synadia system ID and API token are not set")
+	}
+	return client.Check(ctx)
 }
 
 // initializeSystemComponents creates system operator, account, role, and user if they don't exist.
@@ -603,6 +649,15 @@ func validateOptions(options Options) error {
 	}
 	if err := utils.ValidateURL(options.NATSServerURL, "NATS server URL"); err != nil {
 		return err
+	}
+
+	if (options.Synadia.SystemID == "") != (options.Synadia.APIToken == "") {
+		return fmt.Errorf("the Synadia system ID and API token must be set together")
+	}
+	if options.Synadia.BaseURL != "" {
+		if err := utils.ValidateURL(options.Synadia.BaseURL, "Synadia base URL"); err != nil {
+			return err
+		}
 	}
 
 	for i, url := range options.BackupNATSServerURLs {

@@ -40,6 +40,7 @@ Initialization flows top-down through these in order:
 6. **sync/** — PocketBase `onCreate/onUpdate/onDelete` hooks that trigger JWT regeneration and publishing. Includes debouncing.
 7. **types/** — Shared data structures (AccountRecord, NatsUserRecord, RoleRecord, Options, etc.) and consolidated `RecordTo*Model` converters (`converters.go`)
 8. **utils/** — Logger and helpers
+9. **synadia/** — Client for Synadia Cloud, the hosted backend. The only importer of their SDK
 
 ### Data Flow
 
@@ -73,8 +74,15 @@ PocketBase CRUD (REST API) → Hooks (sync/) → Generate keys/JWTs (nkey/, jwt/
 - **A JSON field never reads back as a Go `string`.** `record.Get()` on one returns `types.JSONRaw` — even for the value `EncryptJSONAndSet` just wrote — so `decryptSigningKeys`' `case string:` branch matched nothing and every encryption-enabled deployment silently parsed **zero** signing keys, the fallback having tried to unmarshal a JSON string as an array and discarded the error. Zero signing keys is fatal, not degraded: it is the same "every account save fails, publisher stuck in bootstrap" failure as above, with nothing in the logs pointing at encryption. The shape has to be decided by the stored JSON, not the Go type — unmarshal into a string, and a blob written by `EncryptJSONAndSet` succeeds while an unencrypted key list fails and falls through to the array path. Pin this at the record→model boundary through a real save *and reload* (`TestRecordToOperatorModel_EncryptedSigningKeysRoundTrip`); an in-memory record or a hand-built model sits below the gap and passes regardless
 - **A private export is granted on the export, and pb-nats signs the token.** `allowed_importers` on a `token_req` export lists the account public keys it grants. When `generateAccountJWT` builds an importer, `signActivations` fills the token of each import that has none, from a local exporter whose export lists the importer and contains the import's subject. It signs with the exporter's IDENTITY seed, so `rotate_keys` does not break every grant. The token lives in the importer's JWT, so an export change republishes each listed importer (`regenerateImporters`). A key removed from the list is also revoked on the export (`revocations`, set in `OnRecordUpdate` so it is part of the same write), because a leaf node keeps the importer JWT it preloaded and a republish never reaches it. `TestActivationTokensAreEnforcedByServer` asserts the server's decision against a real operator-mode nats-server: the granted importer receives, an ungranted and a revoked one do not
 
+- **Hosted NATS (`Options.Synadia`) is a second way to push account state, not a second library.** User code must not ask which backend it is on. The account differences are in `internal/sync/hosted.go` (create, and what is refused) and `syncToSynadia` in the publisher. Hosted may do less than self-operated, with `ErrNotSupportedHosted`, but never the same thing differently, and never silently nothing. A new account feature has to pick one
+- **At Synadia a delete destroys the tenant's streams.** So a suspension queues an upsert there, never a delete, and `syncToSynadia` deletes only when the lookup returned `sql.ErrNoRows`. Any other lookup error proves nothing
+- **The Synadia ids are not writable, in both flavors** (`setupSynadiaFieldHooks`). A consumer's rules may let a tenant edit its account, and an id naming another account would suspend or delete that one. `unsavedAccounts` guards the other path: only an account this process created is deleted after a failed save, never an id read from a record
+- **A Synadia outage does not use up queue attempts** (`synadia.IsUnavailable`), and a run stops at the first one, because saves wait on the queue lock for as long as it is held
+- **The fake API in `fakecloud_test.go` cannot tell you what Synadia does.** Their API is beta. Run `TestSynadiaLive` against the real service before a release that touches this code: set `SYNADIA_SYSTEM_ID` and `SYNADIA_API_TOKEN`, then `go test -count=1 -v -run TestSynadiaLive .`. It needs one free account slot and deletes what it creates. CI runs the same checks against the fake (`TestSynadiaSmoke`)
+
 ## Key Dependencies
 
 - `ganigeorgiev.com/pocketbase/pocketbase` — Core framework being extended
 - `github.com/nats-io/jwt/v2`, `nats.go`, `nkeys` — NATS JWT generation, client, and key cryptography
 - `github.com/spf13/cobra` — CLI commands
+- `github.com/synadia-io/control-plane-sdk-go` — Synadia Cloud API, used only by `internal/synadia`

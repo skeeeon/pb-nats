@@ -14,6 +14,7 @@ import (
 	"github.com/skeeeon/pb-nats/internal/jwt"
 	"github.com/skeeeon/pb-nats/internal/nkey"
 	"github.com/skeeeon/pb-nats/internal/publisher"
+	"github.com/skeeeon/pb-nats/internal/synadia"
 	pbtypes "github.com/skeeeon/pb-nats/internal/types"
 	"github.com/skeeeon/pb-nats/internal/utils"
 )
@@ -27,6 +28,11 @@ type Manager struct {
 	options         pbtypes.Options
 	logger          *utils.Logger
 	systemAccountID string
+
+	// Set when Synadia Cloud hosts NATS, nil when self-operated (hosted.go).
+	synadia *synadia.Client
+	// Accounts made at Synadia whose record is not saved yet, by Synadia id.
+	unsavedAccounts sync.Map
 
 	// Debouncing state
 	timer      *time.Timer
@@ -47,6 +53,7 @@ func NewManager(app *pocketbase.PocketBase, jwtGen *jwt.Generator, nkeyManager *
 		publisher:       publisher,
 		options:         options,
 		systemAccountID: systemAccountID,
+		synadia:         synadia.New(options.Synadia),
 		logger:          utils.NewLogger(options.LogToConsole),
 	}
 }
@@ -77,7 +84,7 @@ func (sm *Manager) ReconcileAccounts() error {
 		if record.Id == sm.systemAccountID {
 			continue
 		}
-		if err := sm.publisher.QueueAccountUpdate(record.Id, pbtypes.PublishActionUpsert, "", ""); err != nil {
+		if err := sm.publisher.QueueAccountUpdate(record.Id, pbtypes.PublishActionUpsert, "", "", ""); err != nil {
 			sm.logger.Warning("Failed to queue account %s for reconciliation: %v", record.Id, err)
 			continue
 		}
@@ -94,6 +101,10 @@ func (sm *Manager) ReconcileAccounts() error {
 func (sm *Manager) SetupHooks() error {
 	sm.logger.Info("Setting up PocketBase hooks for NATS sync...")
 
+	sm.setupSynadiaFieldHooks()
+	if sm.synadia != nil {
+		sm.setupHostedHooks()
+	}
 	sm.setupAccountHooks()
 	sm.setupUserHooks()
 	sm.setupRoleHooks()
@@ -277,7 +288,13 @@ func (sm *Manager) setupAccountHooks() {
 
 		switch {
 		case wasActive && !isActive:
-			sm.scheduleDelete(e.Record)
+			if sm.synadia != nil {
+				// Never a delete: at Synadia that destroys the account and its
+				// streams. The queue reads the state and disables the key.
+				sm.scheduleSync(e.Record.Id, pbtypes.PublishActionUpsert)
+			} else {
+				sm.scheduleDelete(e.Record)
+			}
 			sm.logger.Info("Account %s deactivated — withdrawing from NATS, connected clients will be disconnected",
 				e.Record.GetString("name"))
 		case isActive:
@@ -837,17 +854,18 @@ func (sm *Manager) shouldHandleEvent(collectionName, eventType string) bool {
 
 // scheduleSync schedules a NATS publishing operation with debouncing.
 func (sm *Manager) scheduleSync(accountID, action string) {
-	sm.enqueue(accountID, action, "", "")
+	sm.enqueue(accountID, action, "", "", "")
 }
 
-// scheduleDelete schedules NATS account removal, snapshotting the public key and
-// name from the (already deleted) record so the operation can be published later.
+// scheduleDelete schedules NATS account removal, snapshotting the public key, name
+// and Synadia id from the (already deleted) record so the operation can be published later.
 func (sm *Manager) scheduleDelete(record *core.Record) {
-	sm.enqueue(record.Id, pbtypes.PublishActionDelete, record.GetString("public_key"), record.GetString("name"))
+	sm.enqueue(record.Id, pbtypes.PublishActionDelete,
+		record.GetString("public_key"), record.GetString("name"), record.GetString("synadia_account_id"))
 }
 
 // enqueue queues an account operation and (re)arms the debounce timer.
-func (sm *Manager) enqueue(accountID, action, publicKey, accountName string) {
+func (sm *Manager) enqueue(accountID, action, publicKey, accountName, synadiaAccountID string) {
 	if sm.publisher == nil {
 		return // a Manager built without one (tests) queues nothing
 	}
@@ -859,7 +877,7 @@ func (sm *Manager) enqueue(accountID, action, publicKey, accountName string) {
 		sm.timer.Stop()
 	}
 
-	if err := sm.publisher.QueueAccountUpdate(accountID, action, publicKey, accountName); err != nil {
+	if err := sm.publisher.QueueAccountUpdate(accountID, action, publicKey, accountName, synadiaAccountID); err != nil {
 		sm.logger.Warning("Failed to queue account update for account %s: %v", accountID, err)
 	}
 
@@ -886,17 +904,25 @@ func (sm *Manager) generateAccountKeys(record *core.Record) error {
 		return utils.WrapError(err, "failed to get private key from seed")
 	}
 
-	signingPrivateKey, err := sm.nkeyManager.GetPrivateKeyFromSeed(signingKey)
-	if err != nil {
-		return utils.WrapError(err, "failed to get signing private key from seed")
-	}
-
 	record.Set("public_key", public)
 	if err := pbtypes.EncryptAndSet(record, "private_key", privateKey, sm.options.EncryptionKey); err != nil {
 		return utils.WrapError(err, "failed to encrypt account private key")
 	}
 	if err := pbtypes.EncryptAndSet(record, "seed", seed, sm.options.EncryptionKey); err != nil {
 		return utils.WrapError(err, "failed to encrypt account seed")
+	}
+
+	if err := sm.setSigningKey(record, signingPublic, signingKey); err != nil {
+		return err
+	}
+	return sm.generateAccountJWT(record)
+}
+
+// setSigningKey makes one key the account's only signing key.
+func (sm *Manager) setSigningKey(record *core.Record, signingPublic, signingKey string) error {
+	signingPrivateKey, err := sm.nkeyManager.GetPrivateKeyFromSeed(signingKey)
+	if err != nil {
+		return utils.WrapError(err, "failed to get signing private key from seed")
 	}
 
 	pub, priv := pbtypes.NewSigningKeyPair(signingPublic, signingPrivateKey, signingKey)
@@ -911,8 +937,7 @@ func (sm *Manager) generateAccountKeys(record *core.Record) error {
 	if err := pbtypes.EncryptJSONAndSet(record, "signing_keys_private", privJSON, sm.options.EncryptionKey); err != nil {
 		return utils.WrapError(err, "failed to encrypt account signing keys")
 	}
-
-	return sm.generateAccountJWT(record)
+	return nil
 }
 
 // generateAccountJWT creates an account JWT using the system operator's signing key.

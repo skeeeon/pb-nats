@@ -72,7 +72,12 @@ type AccountRecord struct {
 	SigningKeysPrivate []SigningKeyPrivate `json:"signing_keys_private"`
 	JWT                string              `json:"jwt"`
 	Active             bool                `json:"active"`
-	RotateKeys         bool                `json:"rotate_keys"`
+
+	// Hosted NATS only: the account and its signing key group at Synadia Cloud.
+	SynadiaAccountID  string `json:"synadia_account_id"`
+	SynadiaKeyGroupID string `json:"synadia_key_group_id"`
+
+	RotateKeys bool `json:"rotate_keys"`
 
 	// Revocations maps a user public key to a unix-second cutoff. NATS rejects any
 	// user JWT for that key issued at or before the cutoff. Entries are permanent
@@ -476,6 +481,25 @@ type Options struct {
 	// (private keys, seeds, signing keys) when set. Must be exactly 32 characters.
 	// Empty string disables encryption.
 	EncryptionKey string
+
+	// Synadia makes Synadia Cloud the NATS backend, for the whole install. Unset,
+	// the default, pb-nats runs its own operator over $SYS. Choose it before the
+	// first account is created: an install cannot switch.
+	Synadia SynadiaOptions
+}
+
+// SynadiaOptions connects pb-nats to a Synadia Cloud system.
+type SynadiaOptions struct {
+	SystemID string
+	// APIToken controls the whole Synadia team it belongs to. Never log it.
+	APIToken string
+	// BaseURL is the control plane. Empty means https://cloud.synadia.com.
+	BaseURL string
+}
+
+// Enabled reports whether Synadia Cloud is the backend.
+func (o SynadiaOptions) Enabled() bool {
+	return o.SystemID != "" && o.APIToken != ""
 }
 
 // Collection names with nats_ prefix for clear identification

@@ -45,6 +45,7 @@ var (
 	ErrQueueFull      = errors.New("publish queue is full")     // Queue capacity exceeded
 
 	// Configuration errors - System setup issues
+	ErrBackendMismatch      = errors.New("an install cannot switch between its own operator and Synadia Cloud")
 	ErrInvalidOptions       = errors.New("invalid options provided")  // Configuration validation failed
 	ErrMissingOperator      = errors.New("system operator not found") // Operator initialization missing
 	ErrMissingSystemAccount = errors.New("system account not found")  // System account missing
@@ -61,6 +62,12 @@ var (
 	ErrDeviceKeyRevoked     = pbtypes.ErrDeviceKeyRevoked
 	ErrPublicKeyImmutable   = pbtypes.ErrPublicKeyImmutable
 	ErrPublicKeyWithoutSeed = pbtypes.ErrPublicKeyWithoutSeed
+)
+
+// Hosted NATS errors, returned (wrapped in a 400) by a save. Match with errors.Is.
+var (
+	ErrNotSupportedHosted = pbtypes.ErrNotSupportedHosted
+	ErrSynadiaIDImmutable = pbtypes.ErrSynadiaIDImmutable
 )
 
 // IsTemporaryError determines if an error represents a temporary condition that

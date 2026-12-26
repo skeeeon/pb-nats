@@ -44,3 +44,14 @@ var (
 	// with its seed. A row created with one and not the other got no JWT, ever.
 	ErrPublicKeyWithoutSeed = errors.New("a platform-held public_key needs its seed; use device_key for a key the device holds")
 )
+
+// Hosted NATS errors (Synadia Cloud as the backend).
+var (
+	// ErrNotSupportedHosted: hosted does less than self-operated, and says so
+	// rather than doing nothing.
+	ErrNotSupportedHosted = errors.New("not supported when Synadia Cloud hosts NATS")
+
+	// ErrSynadiaIDImmutable: the ids say which account at Synadia a record is, and
+	// only pb-nats sets them.
+	ErrSynadiaIDImmutable = errors.New("synadia_account_id and synadia_key_group_id are set by pb-nats and cannot change")
+)

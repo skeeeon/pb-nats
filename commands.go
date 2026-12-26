@@ -382,6 +382,9 @@ type CommandOptions struct {
 	// EncryptionKey must match Options.EncryptionKey when at-rest encryption is enabled,
 	// otherwise operator records cannot be decrypted for export.
 	EncryptionKey string
+	// Synadia must match Options.Synadia. When it is set there is no server to
+	// configure, and the export command says so.
+	Synadia SynadiaOptions
 }
 
 // DefaultCommandOptions returns sensible defaults for command options.
@@ -420,6 +423,10 @@ Examples:
   ./myapp nats export --nats-conf
   ./myapp nats export --operator-conf`,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if opts.Synadia.Enabled() {
+				return fmt.Errorf("nats export: %w: there is no nats-server to configure", ErrNotSupportedHosted)
+			}
+
 			// A preview flag prints one artifact to stdout and writes nothing, so
 			// combining it with an explicit --output is a contradiction: the
 			// caller asked for files in a directory and would get text on a
