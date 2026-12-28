@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.6.1
 
 ### Fixed: seeds and private keys are hidden on installs of any age
 
