@@ -230,8 +230,8 @@ Internal collection — should remain locked. Contains the operator identity, si
 |-------|------|--------|-------------|
 | `name` | Text | | Operator name |
 | `public_key` | Text | | Operator identity public key |
-| `private_key` | Text | | Operator private key. Only the locked API rules protect it |
-| `seed` | Text | | Operator seed. Only the locked API rules protect it |
+| `private_key` | Text | Yes | Operator private key |
+| `seed` | Text | Yes | Operator seed |
 | `signing_keys` | JSON | | Array of signing public keys |
 | `signing_keys_private` | JSON | Yes | Array of signing key material |
 | `jwt` | Text | | Operator JWT |
@@ -453,7 +453,7 @@ app.Save(accounts)
 
 ### Hidden Fields
 
-Sensitive cryptographic material (`private_key`, `seed`, `signing_keys_private`) is marked `Hidden: true` on accounts and users, so API responses to anyone but a superuser leave it out, whatever the access rules say. On `nats_system_operator` only `signing_keys_private` is hidden: its locked API rules are all that protects `private_key` and `seed`, so never open them.
+Sensitive cryptographic material (`private_key`, `seed`, `signing_keys_private`) is marked `Hidden: true` on the operator, accounts and users, so API responses to anyone but a superuser leave it out, whatever the access rules say. pb-nats sets this at every start, so it also covers collections made by an older version.
 
 ### Protected Records
 

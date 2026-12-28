@@ -92,6 +92,10 @@ func (cm *Manager) InitializeCollections() error {
 	if err := cm.ensurePublishQueueFields(); err != nil {
 		return fmt.Errorf("failed to ensure publish queue fields: %w", err)
 	}
+	// Last, so it covers whatever the passes above added.
+	if err := cm.hideSecretFields(); err != nil {
+		return fmt.Errorf("failed to hide secret fields: %w", err)
+	}
 	return nil
 }
 
@@ -116,8 +120,8 @@ func (cm *Manager) createSystemOperatorCollection() error {
 	// The identity key: not required, so it can be taken offline. Nothing in a running
 	// pb-nats reads it — account JWTs and the CLAIMS.DELETE claim are both signed with a
 	// signing key. See ensureOperatorIdentityOptional.
-	collection.Fields.Add(&core.TextField{Name: "private_key", Required: false, Max: 200})
-	collection.Fields.Add(&core.TextField{Name: "seed", Required: false, Max: 200})
+	collection.Fields.Add(&core.TextField{Name: "private_key", Required: false, Max: 200, Hidden: true})
+	collection.Fields.Add(&core.TextField{Name: "seed", Required: false, Max: 200, Hidden: true})
 	collection.Fields.Add(&core.JSONField{Name: "signing_keys", Required: false, MaxSize: 10000})
 	collection.Fields.Add(&core.JSONField{Name: "signing_keys_private", Required: false, MaxSize: 10000, Hidden: true})
 	collection.Fields.Add(&core.TextField{Name: "jwt", Max: 5000})
@@ -962,4 +966,35 @@ func (cm *Manager) ensureOperatorIdentityOptional() error {
 		return nil
 	}
 	return cm.app.Save(collection)
+}
+
+// hideSecretFields marks every seed and private key column hidden, on collections of any
+// age. The create functions do it only for a new collection: a collection made before
+// they did kept its keys readable through any API rule its application opened, and the
+// operator's own two were never hidden at all. signing_private_key and signing_seed are
+// the columns signing_keys_private replaced. They still hold the first signing key.
+func (cm *Manager) hideSecretFields() error {
+	for _, name := range []string{
+		pbtypes.SystemOperatorCollectionName,
+		cm.options.AccountCollectionName,
+		cm.options.UserCollectionName,
+	} {
+		collection, err := cm.app.FindCollectionByNameOrId(name)
+		if err != nil {
+			return err
+		}
+		changed := false
+		for _, secret := range []string{"private_key", "seed", "signing_private_key", "signing_seed", "signing_keys_private"} {
+			if field := collection.Fields.GetByName(secret); field != nil && !field.GetHidden() {
+				field.SetHidden(true)
+				changed = true
+			}
+		}
+		if changed {
+			if err := cm.app.Save(collection); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

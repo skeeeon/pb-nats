@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed: seeds and private keys are hidden on installs of any age
+
+Start-up now marks every seed and private key column hidden on `nats_system_operator`, accounts and users.
+
+- **Accounts and users created before April 2026** (before v0.1.0) kept those columns readable. pb-nats hid them only when it created the collection. If your application opened a list or view rule on accounts or users, whoever that rule admits could read the keys.
+- **The operator's `private_key` and `seed`** were never hidden, on any install. Its API rules are locked, so only an application that opened one exposed them.
+
+**If either applies to you, treat those keys as leaked and replace them.** An application that hides these fields in its own schema is not affected. Superusers still see the values.
+
 ## v0.6.0
 
 ### Added: Synadia Cloud as the NATS backend
