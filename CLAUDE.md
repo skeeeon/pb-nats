@@ -17,7 +17,7 @@ go vet ./...                # Static analysis
 go fmt ./...                # Format code
 ```
 
-Examples can be built/run individually: `go run ./examples/basic`, `go run ./examples/advanced`, `go run ./examples/integration`.
+The examples are their own module: `cd examples && go run ./basic` (or `./advanced`).
 
 ## Architecture
 
@@ -32,7 +32,7 @@ Examples can be built/run individually: `go run ./examples/basic`, `go run ./exa
 
 Initialization flows top-down through these in order:
 
-1. **collections/** — Creates/manages 5 PocketBase collections: `nats_system_operator`, `nats_accounts`, `nats_roles`, `nats_users`, `nats_publish_queue`
+1. **collections/** — Creates/manages 7 PocketBase collections: `nats_system_operator`, `nats_accounts`, `nats_roles`, `nats_users`, `nats_account_exports`, `nats_account_imports`, `nats_publish_queue`
 2. **nkey/** — Generates NATS NKey pairs (operator, account, user)
 3. **jwt/** — Generates NATS JWTs with limits and permissions applied
 4. **connection/** — Persistent single NATS connection with failover to backup servers, exponential backoff, and bootstrap mode (works without NATS running)

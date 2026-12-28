@@ -230,8 +230,8 @@ Internal collection — should remain locked. Contains the operator identity, si
 |-------|------|--------|-------------|
 | `name` | Text | | Operator name |
 | `public_key` | Text | | Operator identity public key |
-| `private_key` | Text | Yes | Operator private key |
-| `seed` | Text | Yes | Operator seed |
+| `private_key` | Text | | Operator private key. Only the locked API rules protect it |
+| `seed` | Text | | Operator seed. Only the locked API rules protect it |
 | `signing_keys` | JSON | | Array of signing public keys |
 | `signing_keys_private` | JSON | Yes | Array of signing key material |
 | `jwt` | Text | | Operator JWT |
@@ -295,7 +295,7 @@ Consumes subjects exported by other accounts. The exporting account is reference
 | `name` | Text | Import name |
 | `subject` | Text | Subject being imported |
 | `account` | Text | Exporting account's public key |
-| `token` | Text | Activation JWT (required when export has `token_req`) |
+| `token` | Text | Activation JWT, for an export with `token_req`. pb-nats signs it when the exporter is in this database and lists this account in `allowed_importers`. Set it yourself for any other exporter |
 | `local_subject` | Text | Local subject remapping (supports `$1`, `$2` references) |
 | `type` | Select | `stream` or `service` |
 | `share` | Bool | Enable latency tracking (service only) |
@@ -356,7 +356,7 @@ Internal queue for reliable JWT publishing. Should remain locked.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `account_id` | Relation | Account being published |
+| `account_id` | Text | Account being published |
 | `action` | Select | `upsert` or `delete` |
 | `message` | Text | Error message on failure |
 | `attempts` | Number | Retry count (0-10) |
@@ -425,7 +425,7 @@ POST /api/collections/nats_account_imports/records
 
 ### Token-Required Exports
 
-For restricted access, set `token_req: true` on the export. Importing accounts must provide an activation token (JWT) in the import's `token` field.
+For restricted access, set `token_req: true` on the export and list each importing account's public key in its `allowed_importers`. pb-nats then signs the activation token. An importer needs its own `token` only when the exporter is not in this database.
 
 ### How It Works
 
@@ -453,7 +453,7 @@ app.Save(accounts)
 
 ### Hidden Fields
 
-Sensitive cryptographic material (`private_key`, `seed`, `signing_keys_private`) is marked `Hidden: true` on all collections. These fields are never included in API responses, regardless of access rules.
+Sensitive cryptographic material (`private_key`, `seed`, `signing_keys_private`) is marked `Hidden: true` on accounts and users, so API responses to anyone but a superuser leave it out, whatever the access rules say. On `nats_system_operator` only `signing_keys_private` is hidden: its locked API rules are all that protects `private_key` and `seed`, so never open them.
 
 ### Protected Records
 
@@ -786,7 +786,7 @@ Users, roles, permissions, credentials and device-held keys work exactly as they
 | Account limits | the `max_*` fields | set by your Synadia plan. The `max_*` fields apply only to the JWT that a leaf node preloads |
 
 - **The backend is chosen for the whole install, before the first account.** pb-nats refuses to start (`ErrBackendMismatch`) when the stored accounts belong to the other one.
-- **Not supported** (`ErrNotSupportedHosted`): account exports and imports, adding, removing or rotating account signing keys, and `nats export`.
+- **Not supported** (`ErrNotSupportedHosted`): account exports and imports, adding, removing or rotating account signing keys, and `nats export` (set the same `Synadia` value in `CommandOptions`).
 - **`jwt` on an account is signed by this install's own operator** and is never sent to Synadia. Give it to a leaf node that trusts that operator. It names the same account and signing key, so the same users work on both sides.
 - **While Synadia does not answer**, no account can be created. Revocations and suspensions wait in the queue without using up attempts. Users in existing accounts can still be created.
 - **Every stream and bucket needs a maximum size.** Synadia refuses one without `max_bytes`.
@@ -799,6 +799,7 @@ Users, roles, permissions, credentials and device-held keys work exactly as they
 pbnats.RegisterCommandsWithOptions(app, pbnats.CommandOptions{
     DefaultServerName:      "my-nats-server",
     DefaultPort:            4222,
+    DefaultWebsocketPort:   9222,  // 0 = no WebSocket listener, so no browsers
     DefaultJetstreamStore:  "/var/lib/nats/jetstream",
     DefaultOutputDir:       "./nats-config",
     DefaultLeafnodePort:    7422,  // 0 = no leafnodes block
@@ -840,7 +841,7 @@ if pbnats.IsPermanentError(err) {
 
 **Permission issues**: Check deny permissions (both role and user level). Deny takes precedence. Per-user permissions are additive (union), not replacements.
 
-**Signing key issues**: After `rotate_keys`, all user JWTs are invalid — regenerate explicitly. After `remove_signing_key`, only JWTs signed by that key are invalidated.
+**Signing key issues**: After `rotate_keys` or `remove_signing_key`, pb-nats reissues every active user of the account. Clients must download the new `creds_file`.
 
 **Resource limits**: `-1` = unlimited, positive = specific limit. `0` is a limit of zero, not "off": it refuses every connection (`max_connections`), disconnects at CONNECT (`max_subscriptions`), or disconnects on the first non-empty publish (`max_payload`). `max_data` is not enforced. Unset limit fields store `0`, so a client that is disconnected right after connecting usually has an unset limit on its role or account. See [Limit Values](#limit-values).
 
