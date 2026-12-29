@@ -24,7 +24,7 @@ The examples are their own module: `cd examples && go run ./basic` (or `./advanc
 ### Public API (root package `pbnats`)
 
 - **`Setup(app, options)`** — Entry point. Registers a PocketBase bootstrap hook that initializes all components in dependency order. Returns immediately; actual init happens at bootstrap.
-- **`RegisterCommands(app)`** — Adds `nats export` CLI commands (operator JWT, nats.conf, operator.conf).
+- **`RegisterCommands(app)`** — Adds the `nats export` (operator JWT, nats.conf, operator.conf) and `nats handover` (hosted only) CLI commands.
 - **`DefaultOptions()`** — Returns default configuration. Callers override fields as needed.
 - **`errors.go`** — Typed errors with classification (transient vs permanent, retryable, etc.).
 
@@ -79,6 +79,7 @@ PocketBase CRUD (REST API) → Hooks (sync/) → Generate keys/JWTs (nkey/, jwt/
 - **The Synadia ids are not writable, in both flavors** (`setupSynadiaFieldHooks`). A consumer's rules may let a tenant edit its account, and an id naming another account would suspend or delete that one. `unsavedAccounts` guards the other path: only an account this process created is deleted after a failed save, never an id read from a record
 - **A hosted `rotate_keys` makes a new key group, and the queue disables and then deletes the older ones** (`deleteReplacedGroups`). It compares creation times and never touches a group newer than the stored one: that belongs to a rotation whose save has not finished. Synadia refuses to delete an enabled group. Its own rotate call is not used, because the old key keeps working after it (both seen live, 2026-12-28)
 - **A Synadia outage does not use up queue attempts** (`synadia.IsUnavailable`), and a run stops at the first one, because saves wait on the queue lock for as long as it is held
+- **`nats handover` (`handover.go`) only reads the database.** It sends each account's waiting revocations itself (`SyncAccount`), because nothing runs the queue once the application is gone. It skips suspended accounts and inactive users, and Synadia refuses a user without its seed, so `device_key` users stay behind
 - **The fake API in `fakecloud_test.go` cannot tell you what Synadia does.** Their API is beta. Run `TestSynadiaLive` against the real service before a release that touches this code: set `SYNADIA_SYSTEM_ID` and `SYNADIA_API_TOKEN`, then `go test -count=1 -v -run TestSynadiaLive .`. It needs one free account slot and deletes what it creates. CI runs the same checks against the fake (`TestSynadiaSmoke`)
 
 ## Key Dependencies

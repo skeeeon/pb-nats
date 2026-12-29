@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.8.0
+
+### Added: `nats handover`, the way out of a hosted install
+
+Synadia Cloud has the accounts of a hosted install, but not their users. `nats handover` imports every active user there, with its secret key. Their credentials keep working, and pb-nats is no longer needed.
+
+- It asks before it sends the keys (`--yes` skips that), and changes nothing in the database. Running it again skips the users that are already there.
+- A user with `device_key` cannot be handed over: Synadia requires the secret key.
+- If you use a custom user collection name, set the new `CommandOptions.UserCollectionName`.
+
 ## v0.7.0
 
 ### Added: `rotate_keys` on hosted accounts

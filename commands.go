@@ -357,7 +357,7 @@ func RegisterCommandsWithOptions(app *pocketbase.PocketBase, opts CommandOptions
 	}
 
 	exportCmd := createExportCommandWithOptions(app, opts)
-	natsCmd.AddCommand(exportCmd)
+	natsCmd.AddCommand(exportCmd, createHandoverCommand(app, opts))
 
 	app.RootCmd.AddCommand(natsCmd)
 }
@@ -379,11 +379,14 @@ type CommandOptions struct {
 	// AccountCollectionName must match Options.AccountCollectionName when a
 	// custom account collection name is used.
 	AccountCollectionName string
+	// UserCollectionName must match Options.UserCollectionName when a custom user
+	// collection name is used.
+	UserCollectionName string
 	// EncryptionKey must match Options.EncryptionKey when at-rest encryption is enabled,
 	// otherwise operator records cannot be decrypted for export.
 	EncryptionKey string
 	// Synadia must match Options.Synadia. When it is set there is no server to
-	// configure, and the export command says so.
+	// configure, and the export command says so. The handover command needs it.
 	Synadia SynadiaOptions
 }
 
@@ -396,6 +399,7 @@ func DefaultCommandOptions() CommandOptions {
 		DefaultJetstreamStore: "./storage/jetstream",
 		DefaultOutputDir:      "",
 		AccountCollectionName: DefaultAccountCollectionName,
+		UserCollectionName:    DefaultUserCollectionName,
 	}
 }
 

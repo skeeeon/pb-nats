@@ -45,6 +45,7 @@ type fakeAccount struct {
 	token    string
 	groups   []*fakeGroup
 	claims   *jwt.AccountClaims
+	users    map[string]string // imported ones: public key -> JWT
 }
 
 // fakeGroup is a signing key group. Its id is "sk-<account id>-<n>".
@@ -186,6 +187,8 @@ const (
 	callPatchGroup = "PATCH /account-sk-groups/{id}"
 	callListGroups = "GET /accounts/{id}/account-sk-groups"
 	callDropGroup  = "DELETE /account-sk-groups/{id}"
+	callListUsers  = "GET /accounts/{id}/nats-users"
+	callImportUser = "POST /systems/{id}/import-user"
 	callRevoke     = "PUT /accounts/{id}/nats-user-revocations/{pub}"
 )
 
@@ -259,7 +262,7 @@ func (f *fakeCloud) routes() http.Handler {
 			return 0, nil, err
 		}
 		f.nextID++
-		a := &fakeAccount{id: fmt.Sprintf("acc%d", f.nextID), name: req.Name, claims: jwt.NewAccountClaims(pub)}
+		a := &fakeAccount{id: fmt.Sprintf("acc%d", f.nextID), name: req.Name, claims: jwt.NewAccountClaims(pub), users: map[string]string{}}
 		// As on Synadia: limits per replica count, and a size required on every stream.
 		a.claims.Limits.JetStreamTieredLimits = jwt.JetStreamTieredLimits{
 			"R1": {DiskStorage: 1 << 30, Streams: 5, Consumer: 50, MaxBytesRequired: true},
@@ -329,6 +332,46 @@ func (f *fakeCloud) routes() http.Handler {
 		g := a.group(r.PathValue("id"))
 		g.disabled = req.Disabled
 		return 200, group(g), f.push(a)
+	})
+	handle(callListUsers, func(_ *http.Request, a *fakeAccount) (int, any, error) {
+		items := []any{}
+		for pub, token := range a.users {
+			items = append(items, map[string]any{"id": "user-" + pub, "user_public_key": pub, "jwt": token})
+		}
+		return 200, map[string]any{"items": items}, nil
+	})
+	// As on Synadia: the seed is required, and the user lands in the account and key group
+	// that signed its JWT.
+	handle(callImportUser, func(r *http.Request, _ *fakeAccount) (int, any, error) {
+		var req struct{ Jwt, Seed string }
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			return 0, nil, err
+		}
+		claims, err := jwt.DecodeUserClaims(req.Jwt)
+		if err != nil {
+			return 0, nil, err
+		}
+		kp, err := nkeys.FromSeed([]byte(req.Seed))
+		if err != nil {
+			return 0, nil, errors.New("error decoding provided seed: nkeys: invalid seed")
+		}
+		if pub, err := kp.PublicKey(); err != nil || pub != claims.Subject {
+			return 0, nil, errors.New("the seed is not the user's")
+		}
+		for _, a := range f.accounts {
+			if a.claims.Subject != claims.IssuerAccount {
+				continue
+			}
+			if !slices.ContainsFunc(a.groups, func(g *fakeGroup) bool { return g.key == claims.Issuer && !g.disabled }) {
+				return 0, nil, errors.New("unknown signing key")
+			}
+			if a.users[claims.Subject] != "" {
+				return 0, nil, errors.New("the user exists")
+			}
+			a.users[claims.Subject] = req.Jwt
+			return 201, map[string]any{"id": "user-" + claims.Subject, "user_public_key": claims.Subject, "jwt": req.Jwt}, nil
+		}
+		return 0, nil, errors.New("unknown account")
 	})
 	handle(callRevoke, func(r *http.Request, a *fakeAccount) (int, any, error) {
 		var req struct{ Before int64 }

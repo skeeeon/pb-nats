@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -165,6 +166,16 @@ func smoke(t *testing.T, cloud SynadiaOptions, natsURL, wsURL, leafURL string) {
 	setField(t, app, pbtypes.DefaultAccountCollectionName, accountID, "rotate_keys", true)
 	connects(natsURL, bobCreds, false, "after a key rotation, the old credentials are refused")
 	connects(natsURL, creds(t, app, bob), true, "and the new ones work")
+
+	// Last, because pb-nats does not manage an account any more once it is handed over.
+	out, err := runHandover(app, opts, "y")
+	if err != nil || !strings.Contains(out, "2 handed over") {
+		t.Fatalf("handover: %v\n%s", err, out)
+	}
+	if out, err = runHandover(app, opts, "y"); err != nil || !strings.Contains(out, "2 already there") || strings.Contains(out, "differs") {
+		t.Fatalf("a second handover: %v\n%s", err, out)
+	}
+	connects(natsURL, creds(t, app, bob), true, "after the handover, the same credentials work")
 
 	for _, id := range []string{alice, bob} {
 		if err := app.Delete(reload(t, app, pbtypes.DefaultUserCollectionName, id)); err != nil {

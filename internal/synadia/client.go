@@ -188,6 +188,31 @@ func (c *Client) deleteReplacedGroups(ctx context.Context, accountID string, cur
 	return nil
 }
 
+// ListUsers returns the JWT of every user that Synadia knows in the account, by public
+// key. The users pb-nats signs are not among them until ImportUser has sent them.
+func (c *Client) ListUsers(ctx context.Context, accountID string) (map[string]string, error) {
+	list, _, err := c.api.AccountAPI.ListUsers(c.ctx(ctx), accountID).Execute()
+	if err != nil {
+		return nil, apiError(err)
+	}
+	if list == nil {
+		return nil, errUnreadable
+	}
+	users := make(map[string]string, len(list.Items))
+	for _, user := range list.Items {
+		users[user.UserPublicKey] = user.Jwt
+	}
+	return users, nil
+}
+
+// ImportUser gives Synadia a user that pb-nats signed, with its secret key. The JWT names
+// the account and signing key it belongs to. Synadia refuses a user without its seed.
+func (c *Client) ImportUser(ctx context.Context, token, seed string) error {
+	_, _, err := c.api.SystemAPI.ImportUser(c.ctx(ctx), c.opts.SystemID).
+		SystemUserImportRequest(syncp.SystemUserImportRequest{Jwt: &token, Seed: &seed}).Execute()
+	return apiError(err)
+}
+
 // DeleteAccount deletes the account AND its streams. An account that is already
 // gone is not an error.
 func (c *Client) DeleteAccount(ctx context.Context, accountID string) error {

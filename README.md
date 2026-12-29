@@ -792,6 +792,7 @@ Users, roles, permissions, credentials and device-held keys work exactly as they
 - **While Synadia does not answer**, no account can be created. Revocations, suspensions and the removal of a rotated key wait in the queue without using up attempts, and the old credentials work until then. Users in existing accounts can still be created.
 - **Every stream and bucket needs a maximum size.** Synadia refuses one without `max_bytes`.
 - **Do not create an account inside a transaction**: the API calls would hold the database's write lock.
+- **To leave pb-nats and keep Synadia Cloud**, stop your application and run `./myapp nats handover`. It imports every active user into its account at Synadia, with its secret key, and their credentials keep working. Users with `device_key` cannot be handed over. Do not delete the accounts here afterwards: that deletes them at Synadia too.
 - `pbnats.CheckSynadia(ctx, options.Synadia)` checks the API and the token, for a health check.
 
 ### CLI Command Options
@@ -805,6 +806,10 @@ pbnats.RegisterCommandsWithOptions(app, pbnats.CommandOptions{
     DefaultOutputDir:       "./nats-config",
     DefaultLeafnodePort:    7422,  // 0 = no leafnodes block
     DefaultJetstreamDomain: "hub", // "" = no domain
+    AccountCollectionName:  "nats_accounts", // these four must match Options
+    UserCollectionName:     "nats_users",
+    EncryptionKey:          options.EncryptionKey,
+    Synadia:                options.Synadia,
 })
 ```
 
