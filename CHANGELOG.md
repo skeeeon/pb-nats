@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.7.0
 
 ### Added: `rotate_keys` on hosted accounts
 
