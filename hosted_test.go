@@ -145,7 +145,7 @@ func TestHostedAccountLifecycle(t *testing.T) {
 	if claims.Subject != accountPub {
 		t.Errorf("local JWT names account %s, want %s", claims.Subject, accountPub)
 	}
-	if _, ok := claims.SigningKeys[cloud.key]; !ok {
+	if _, ok := claims.SigningKeys[cloud.groups[0].key]; !ok {
 		t.Error("the local JWT does not list the signing key Synadia made")
 	}
 	if strings.Contains(account.GetString("signing_keys_private"), `"seed":"SA`) {
@@ -420,7 +420,7 @@ func TestHostedRefusesWhatItDoesNotSupport(t *testing.T) {
 	f, app := startHosted(t)
 	accountID, _ := createAccount(t, app, "Acme")
 
-	for field, value := range map[string]any{"rotate_keys": true, "add_signing_key": true, "remove_signing_key": "A1"} {
+	for field, value := range map[string]any{"add_signing_key": true, "remove_signing_key": "A1"} {
 		rec := reload(t, app, pbtypes.DefaultAccountCollectionName, accountID)
 		rec.Set(field, value)
 		if err := app.Save(rec); !errors.Is(err, ErrNotSupportedHosted) {

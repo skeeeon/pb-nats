@@ -28,7 +28,8 @@ const DefaultBaseURL = "https://cloud.synadia.com"
 // every save that queues a change while the queue is being processed.
 const requestTimeout = 10 * time.Second
 
-// signingKeyGroup is the name of the one key group pb-nats uses in each account.
+// signingKeyGroup starts the name of every key group pb-nats makes. An account uses one
+// at a time; a rotation replaces the group.
 const signingKeyGroup = "pb-nats"
 
 // Client talks to the Synadia control plane.
@@ -80,7 +81,11 @@ func (c *Client) CreateAccount(ctx context.Context, name string) (id, publicKey 
 // no scope, because pb-nats writes the permissions into each user.
 func (c *Client) CreateSigningKey(ctx context.Context, accountID string) (groupID, seed string, err error) {
 	resp, _, err := c.api.AccountAPI.CreateAccountSkGroup(c.ctx(ctx), accountID).
-		SigningKeyGroupCreateRequest(syncp.SigningKeyGroupCreateRequest{Name: signingKeyGroup, Programmatic: true}).
+		SigningKeyGroupCreateRequest(syncp.SigningKeyGroupCreateRequest{
+			// Unique, because a rotation makes the new group while the old one still exists.
+			Name:         fmt.Sprintf("%s-%d", signingKeyGroup, time.Now().UnixNano()),
+			Programmatic: true,
+		}).
 		Execute()
 	if err != nil {
 		return "", "", apiError(err)
@@ -97,6 +102,9 @@ func (c *Client) CreateSigningKey(ctx context.Context, accountID string) (groupI
 // An inactive account has its signing key disabled, which disconnects every user.
 // Enabling the key makes the same credentials work again. Revocations go first,
 // so that a user revoked during a suspension is not let back in by the enable.
+//
+// Last, it deletes the groups that a rotation replaced, which cuts off everyone who
+// still uses the old key.
 func (c *Client) SyncAccount(ctx context.Context, accountID, groupID string, active bool, revocations map[string]int64) error {
 	ctx = c.ctx(ctx)
 
@@ -134,24 +142,65 @@ func (c *Client) SyncAccount(ctx context.Context, accountID, groupID string, act
 		return errUnreadable
 	}
 	disabled := !active
-	if group.Disabled == disabled {
-		return nil
+	if group.Disabled != disabled {
+		if err := c.setGroupDisabled(ctx, groupID, disabled); err != nil {
+			return err
+		}
 	}
-	_, _, err = c.api.SigKeyGroupAPI.UpdateAccountSkGroup(ctx, groupID).
+	return c.deleteReplacedGroups(ctx, accountID, group)
+}
+
+func (c *Client) setGroupDisabled(ctx context.Context, groupID string, disabled bool) error {
+	_, _, err := c.api.SigKeyGroupAPI.UpdateAccountSkGroup(ctx, groupID).
 		SigningKeyGroupUpdateRequest(syncp.SigningKeyGroupUpdateRequest{Disabled: &disabled}).Execute()
 	return apiError(err)
+}
+
+// deleteReplacedGroups deletes the key groups pb-nats made before the current one.
+//
+// Only older ones. A newer group belongs to a rotation whose save has not finished, and
+// deleting it would leave the account without a key. If that save failed, nobody has the
+// seed, and the next rotation makes the group an old one.
+func (c *Client) deleteReplacedGroups(ctx context.Context, accountID string, current *syncp.SigningKeyGroupViewResponse) error {
+	list, _, err := c.api.AccountAPI.ListAccountSkGroup(ctx, accountID).Execute()
+	if err != nil {
+		return apiError(err)
+	}
+	if list == nil {
+		return errUnreadable
+	}
+	for _, group := range list.Items {
+		if group.Id == current.Id || !group.Programmatic ||
+			!strings.HasPrefix(group.Name, signingKeyGroup) || !group.Created.Before(current.Created) {
+			continue
+		}
+		// Disabling is what cuts off the old key. Synadia refuses to delete an enabled group.
+		if !group.Disabled {
+			if err := c.setGroupDisabled(ctx, group.Id, true); err != nil && !isNotFound(err) {
+				return fmt.Errorf("disable the replaced signing key: %w", err)
+			}
+		}
+		_, err := c.api.SigKeyGroupAPI.DeleteAccountSkGroup(ctx, group.Id).Execute()
+		if err := apiError(err); err != nil && !isNotFound(err) {
+			return fmt.Errorf("delete the replaced signing key: %w", err)
+		}
+	}
+	return nil
 }
 
 // DeleteAccount deletes the account AND its streams. An account that is already
 // gone is not an error.
 func (c *Client) DeleteAccount(ctx context.Context, accountID string) error {
 	_, err := c.api.AccountAPI.DeleteAccount(c.ctx(ctx), accountID).Execute()
-	err = apiError(err)
-	var refused *Error
-	if errors.As(err, &refused) && refused.Status == http.StatusNotFound {
-		return nil
+	if err := apiError(err); err != nil && !isNotFound(err) {
+		return err
 	}
-	return err
+	return nil
+}
+
+func isNotFound(err error) bool {
+	var refused *Error
+	return errors.As(err, &refused) && refused.Status == http.StatusNotFound
 }
 
 // Error is an answer from Synadia that was not a success.

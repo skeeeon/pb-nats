@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added: `rotate_keys` on hosted accounts
+
+With Synadia Cloud, `rotate_keys` was refused with `ErrNotSupportedHosted`. It now replaces the account's signing key, as on your own servers: every credential in the account stops working, and active users get new ones. Use it when a signing key may have leaked.
+
+- The new key is made first. If Synadia does not answer, the save fails and nothing changes.
+- The old key is disabled and deleted at Synadia after the save. If Synadia goes away in between, that waits in the queue, and the old key works until then.
+- `add_signing_key` and `remove_signing_key` are still refused.
+
 ## v0.6.1
 
 ### Fixed: seeds and private keys are hidden on installs of any age

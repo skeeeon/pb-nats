@@ -93,9 +93,8 @@ func (sm *Manager) setupHostedHooks() {
 	})
 
 	sm.app.OnRecordUpdate(accounts).BindFunc(func(e *core.RecordEvent) error {
-		if e.Record.GetBool("rotate_keys") || e.Record.GetBool("add_signing_key") ||
-			e.Record.GetString("remove_signing_key") != "" {
-			return refuse(fmt.Errorf("changing account signing keys: %w", pbtypes.ErrNotSupportedHosted))
+		if e.Record.GetBool("add_signing_key") || e.Record.GetString("remove_signing_key") != "" {
+			return refuse(fmt.Errorf("adding or removing an account signing key: %w", pbtypes.ErrNotSupportedHosted))
 		}
 		return e.Next()
 	})
@@ -127,7 +126,20 @@ func (sm *Manager) createHostedAccount(ctx context.Context, record *core.Record)
 	record.Set("private_key", "")
 	record.Set("seed", "")
 
-	groupID, seed, err := sm.synadia.CreateSigningKey(ctx, id)
+	if err := sm.useNewHostedKey(ctx, record); err != nil {
+		return err
+	}
+
+	// Signed by our own operator and never sent to Synadia. A leaf node trusts our
+	// operator, so this copy is what makes edge sites work.
+	return sm.generateAccountJWT(record)
+}
+
+// useNewHostedKey makes a signing key at Synadia and makes it the record's only one.
+// On a rotation the old key works until the queue deletes it (SyncAccount), which
+// happens only after the record is saved. So a failed save changes nothing.
+func (sm *Manager) useNewHostedKey(ctx context.Context, record *core.Record) error {
+	groupID, seed, err := sm.synadia.CreateSigningKey(ctx, record.GetString("synadia_account_id"))
 	if err != nil {
 		return err
 	}
@@ -141,13 +153,7 @@ func (sm *Manager) createHostedAccount(ctx context.Context, record *core.Record)
 	if err != nil {
 		return utils.WrapError(err, "failed to read the signing key")
 	}
-	if err := sm.setSigningKey(record, signingPublic, seed); err != nil {
-		return err
-	}
-
-	// Signed by our own operator and never sent to Synadia. A leaf node trusts our
-	// operator, so this copy is what makes edge sites work.
-	return sm.generateAccountJWT(record)
+	return sm.setSigningKey(record, signingPublic, seed)
 }
 
 // dropUnsavedAccount deletes an account made at Synadia whose record was not

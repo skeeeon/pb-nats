@@ -782,13 +782,14 @@ Users, roles, permissions, credentials and device-held keys work exactly as they
 | Revoke a user | account JWT published | one API call |
 | `active: false` | account withdrawn | signing key disabled: everyone is disconnected, and the same credentials work again afterwards |
 | Rename an account | new name published | not sent: Synadia keeps the first name |
+| `rotate_keys` | new key published | new key made at Synadia, then the old one disabled and deleted there. If Synadia does not answer, the save fails and nothing changes |
 | Delete an account | account withdrawn | **the account and its streams are deleted at Synadia** |
 | Account limits | the `max_*` fields | set by your Synadia plan. The `max_*` fields apply only to the JWT that a leaf node preloads |
 
 - **The backend is chosen for the whole install, before the first account.** pb-nats refuses to start (`ErrBackendMismatch`) when the stored accounts belong to the other one.
-- **Not supported** (`ErrNotSupportedHosted`): account exports and imports, adding, removing or rotating account signing keys, and `nats export` (set the same `Synadia` value in `CommandOptions`).
+- **Not supported** (`ErrNotSupportedHosted`): account exports and imports, adding or removing a single account signing key, and `nats export` (set the same `Synadia` value in `CommandOptions`).
 - **`jwt` on an account is signed by this install's own operator** and is never sent to Synadia. Give it to a leaf node that trusts that operator. It names the same account and signing key, so the same users work on both sides.
-- **While Synadia does not answer**, no account can be created. Revocations and suspensions wait in the queue without using up attempts. Users in existing accounts can still be created.
+- **While Synadia does not answer**, no account can be created. Revocations, suspensions and the removal of a rotated key wait in the queue without using up attempts, and the old credentials work until then. Users in existing accounts can still be created.
 - **Every stream and bucket needs a maximum size.** Synadia refuses one without `max_bytes`.
 - **Do not create an account inside a transaction**: the API calls would hold the database's write lock.
 - `pbnats.CheckSynadia(ctx, options.Synadia)` checks the API and the token, for a health check.

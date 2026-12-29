@@ -2,11 +2,13 @@ package pbnats
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -41,9 +43,37 @@ type fakeCloud struct {
 type fakeAccount struct {
 	id, name string
 	token    string
-	key      string // the signing key's public half
-	disabled bool
+	groups   []*fakeGroup
 	claims   *jwt.AccountClaims
+}
+
+// fakeGroup is a signing key group. Its id is "sk-<account id>-<n>".
+type fakeGroup struct {
+	id, name     string
+	key          string // the signing key's public half
+	programmatic bool
+	disabled     bool
+	created      time.Time
+}
+
+func (a *fakeAccount) group(id string) *fakeGroup {
+	for _, g := range a.groups {
+		if g.id == id {
+			return g
+		}
+	}
+	return nil
+}
+
+// groupNames lists the key groups of the account with this Synadia id.
+func (f *fakeCloud) groupNames(id string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	names := []string{}
+	for _, g := range f.accounts[id].groups {
+		names = append(names, g.name)
+	}
+	return names
 }
 
 func must[T any](t *testing.T) func(T, error) T {
@@ -121,8 +151,10 @@ func (f *fakeCloud) names() []string {
 // push signs the account and gives it to the server, as Synadia's sync would.
 func (f *fakeCloud) push(a *fakeAccount) error {
 	a.claims.SigningKeys = jwt.SigningKeys{}
-	if a.key != "" && !a.disabled {
-		a.claims.SigningKeys.Add(a.key)
+	for _, g := range a.groups {
+		if !g.disabled {
+			a.claims.SigningKeys.Add(g.key)
+		}
 	}
 	token, err := a.claims.Encode(f.operator)
 	if err != nil {
@@ -152,12 +184,13 @@ const (
 	callCreateKey  = "POST /accounts/{id}/account-sk-groups"
 	callGetGroup   = "GET /account-sk-groups/{id}"
 	callPatchGroup = "PATCH /account-sk-groups/{id}"
+	callListGroups = "GET /accounts/{id}/account-sk-groups"
+	callDropGroup  = "DELETE /account-sk-groups/{id}"
 	callRevoke     = "PUT /accounts/{id}/nats-user-revocations/{pub}"
 )
 
 func (f *fakeCloud) routes() http.Handler {
 	mux := http.NewServeMux()
-	// The key group of account "acc1" is "sk-acc1". Creating an account has none yet.
 	handle := func(pattern string, fn func(r *http.Request, a *fakeAccount) (int, any, error)) {
 		method, path, _ := strings.Cut(pattern, " ")
 		mux.HandleFunc(method+" /api/core/beta"+path, func(w http.ResponseWriter, r *http.Request) {
@@ -181,8 +214,11 @@ func (f *fakeCloud) routes() http.Handler {
 				http.Error(w, "no token", http.StatusUnauthorized)
 				return
 			}
-			account := f.accounts[strings.TrimPrefix(r.PathValue("id"), "sk-")]
-			if account == nil && !strings.Contains(path, "/systems/") {
+			id := r.PathValue("id")
+			accountID, isGroup := strings.CutPrefix(id, "sk-")
+			accountID, _, _ = strings.Cut(accountID, "-")
+			account := f.accounts[accountID]
+			if (account == nil && !strings.Contains(path, "/systems/")) || (isGroup && account.group(id) == nil) {
 				http.Error(w, "not found", http.StatusNotFound)
 				return
 			}
@@ -202,8 +238,8 @@ func (f *fakeCloud) routes() http.Handler {
 	view := func(a *fakeAccount) map[string]any {
 		return map[string]any{"id": a.id, "name": a.name, "account_public_key": a.claims.Subject, "jwt": a.token}
 	}
-	group := func(a *fakeAccount) map[string]any {
-		return map[string]any{"id": "sk-" + a.id, "disabled": a.disabled}
+	group := func(g *fakeGroup) map[string]any {
+		return map[string]any{"id": g.id, "name": g.name, "programmatic": g.programmatic, "disabled": g.disabled, "created": g.created}
 	}
 
 	handle(callGetSystem, func(r *http.Request, _ *fakeAccount) (int, any, error) {
@@ -237,10 +273,17 @@ func (f *fakeCloud) routes() http.Handler {
 	handle(callGet, func(_ *http.Request, a *fakeAccount) (int, any, error) { return 200, view(a), nil })
 	handle(callDelete, func(_ *http.Request, a *fakeAccount) (int, any, error) {
 		delete(f.accounts, a.id)
-		a.key = ""
+		a.groups = nil
 		return 204, nil, f.push(a)
 	})
-	handle(callCreateKey, func(_ *http.Request, a *fakeAccount) (int, any, error) {
+	handle(callCreateKey, func(r *http.Request, a *fakeAccount) (int, any, error) {
+		var req struct {
+			Name         string
+			Programmatic bool
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			return 0, nil, err
+		}
 		kp, err := nkeys.CreateAccount()
 		if err != nil {
 			return 0, nil, err
@@ -249,21 +292,43 @@ func (f *fakeCloud) routes() http.Handler {
 		if err != nil {
 			return 0, nil, err
 		}
-		if a.key, err = kp.PublicKey(); err != nil {
+		pub, err := kp.PublicKey()
+		if err != nil {
 			return 0, nil, err
 		}
-		body := group(a)
+		f.nextID++
+		g := &fakeGroup{id: fmt.Sprintf("sk-%s-%d", a.id, f.nextID), name: req.Name, key: pub, programmatic: req.Programmatic, created: time.Now()}
+		a.groups = append(a.groups, g)
+		body := group(g)
 		body["seed"] = string(seed)
 		return 201, body, f.push(a)
 	})
-	handle(callGetGroup, func(_ *http.Request, a *fakeAccount) (int, any, error) { return 200, group(a), nil })
+	handle(callGetGroup, func(r *http.Request, a *fakeAccount) (int, any, error) {
+		return 200, group(a.group(r.PathValue("id"))), nil
+	})
+	handle(callListGroups, func(_ *http.Request, a *fakeAccount) (int, any, error) {
+		items := []any{}
+		for _, g := range a.groups {
+			items = append(items, group(g))
+		}
+		return 200, map[string]any{"items": items}, nil
+	})
+	handle(callDropGroup, func(r *http.Request, a *fakeAccount) (int, any, error) {
+		drop := a.group(r.PathValue("id"))
+		if !drop.disabled {
+			return 0, nil, errors.New("cannot delete active signing group - please disable first") // as Synadia answers
+		}
+		a.groups = slices.DeleteFunc(a.groups, func(g *fakeGroup) bool { return g == drop })
+		return 204, nil, f.push(a)
+	})
 	handle(callPatchGroup, func(r *http.Request, a *fakeAccount) (int, any, error) {
 		var req struct{ Disabled bool }
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			return 0, nil, err
 		}
-		a.disabled = req.Disabled
-		return 200, group(a), f.push(a)
+		g := a.group(r.PathValue("id"))
+		g.disabled = req.Disabled
+		return 200, group(g), f.push(a)
 	})
 	handle(callRevoke, func(r *http.Request, a *fakeAccount) (int, any, error) {
 		var req struct{ Before int64 }
