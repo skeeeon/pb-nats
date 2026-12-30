@@ -324,6 +324,8 @@ Permission templates assigned to users. Defines allowed/denied subjects and per-
 
 The limit fields have no default. A role saved without them stores `0`, and its users are disconnected as soon as they connect. See [Limit Values](#limit-values).
 
+A role may produce a user JWT of up to 4,096 bytes. A save that takes it over that is refused with `ErrRoleTooLarge`. A user's own permissions do not count towards it.
+
 ### Users (`nats_users`)
 
 PocketBase auth collection with NATS integration. Each user belongs to one account and one role.

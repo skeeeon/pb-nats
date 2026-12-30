@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.9.0
+
+### Fixed: a role too large to sign is refused, and no longer ignored
+
+A user JWT had to fit a 5,000-character column. When a role edit made it larger, the role saved, the re-sign of each user failed with only a log line, and the users kept their old JWT. **A grant removed in the same edit went on working**, on new connections too. A new user on such a role was created with no credentials.
+
+- **A save that takes a role's JWT over 4,096 bytes is refused** with a 400 that gives the size and the limit (`ErrRoleTooLarge`). That is about 75 subjects of 30 characters. Use wildcards. A role that is already larger can be saved unchanged or made smaller, but cannot grow.
+- **A role that no JWT can be signed from is refused** (`ErrRoleInvalid`), for example when a permission field is not a list.
+- **`nats_users.jwt` and `creds_file` are widened** at start, to 60,000 and 62,000 characters, so a user's own permissions fit on top of the role's. If your application imports its own schema for `nats_users`, set the same sizes there, or the import narrows them again.
+
+**On upgrade:** search your log for `Must be no more than 5000 character(s)`. If it is there, save that role again after the upgrade, so its users get the permissions it shows.
+
 ## v0.8.0
 
 ### Added: `nats handover`, the way out of a hosted install

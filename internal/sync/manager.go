@@ -501,6 +501,20 @@ func (sm *Manager) setupUserHooks() {
 
 // setupRoleHooks registers hooks for role permission changes affecting multiple users.
 func (sm *Manager) setupRoleHooks() {
+	// Before the save, so a refused role changes nothing. The re-sign below runs
+	// after it, once per user, and can only log a failure.
+	checkSize := func(e *core.RecordEvent) error {
+		if e.Record.Collection().Name != sm.options.RoleCollectionName {
+			return e.Next()
+		}
+		if err := sm.checkRoleSize(e.Record); err != nil {
+			return err
+		}
+		return e.Next()
+	}
+	sm.app.OnRecordCreate().BindFunc(checkSize)
+	sm.app.OnRecordUpdate().BindFunc(checkSize)
+
 	sm.app.OnRecordAfterUpdateSuccess().BindFunc(func(e *core.RecordEvent) error {
 		if e.Record.Collection().Name != sm.options.RoleCollectionName {
 			return e.Next()
@@ -516,6 +530,34 @@ func (sm *Manager) setupRoleHooks() {
 		}
 		return e.Next()
 	})
+}
+
+// checkRoleSize refuses a role whose user JWT would be larger than
+// jwt.MaxRoleJWTSize.
+//
+// Nothing checked this before v0.9.0. The users' JWTs outgrew their database
+// field, each re-sign failed with only a log line, and the role saved. Its users
+// kept the JWT they had, so a grant the same edit removed went on working.
+//
+// A role already over the limit is refused only when it grows. That lets someone
+// trim it in steps, and lets a consumer's migration re-save it unchanged.
+func (sm *Manager) checkRoleSize(record *core.Record) error {
+	size, err := sm.jwtGen.RoleJWTSize(pbtypes.RecordToRoleModel(record))
+	if err != nil {
+		// No user could be signed from this role either.
+		return refuse(fmt.Errorf("%w: %v", pbtypes.ErrRoleInvalid, err))
+	}
+	if size <= jwt.MaxRoleJWTSize {
+		return nil
+	}
+	if !record.IsNew() {
+		before, err := sm.jwtGen.RoleJWTSize(pbtypes.RecordToRoleModel(record.Original()))
+		if err == nil && size <= before {
+			return nil
+		}
+	}
+	return refuse(fmt.Errorf("%w: its credentials would be %d bytes, and the limit is %d. Use wildcards or remove subjects",
+		pbtypes.ErrRoleTooLarge, size, jwt.MaxRoleJWTSize))
 }
 
 // setupExportHooks registers hooks for account export changes.

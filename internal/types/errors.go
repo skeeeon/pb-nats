@@ -45,6 +45,16 @@ var (
 	ErrPublicKeyWithoutSeed = errors.New("a platform-held public_key needs its seed; use device_key for a key the device holds")
 )
 
+// Role errors, returned by a save of a role.
+var (
+	// ErrRoleTooLarge: the role's user JWT would be over jwt.MaxRoleJWTSize.
+	ErrRoleTooLarge = errors.New("this role is too large")
+
+	// ErrRoleInvalid: no user JWT can be signed from the role, for example
+	// because a permission field is not a list of subjects.
+	ErrRoleInvalid = errors.New("this role is not valid")
+)
+
 // Hosted NATS errors (Synadia Cloud as the backend).
 var (
 	// ErrNotSupportedHosted: hosted does less than self-operated, and says so

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	jwt "github.com/nats-io/jwt/v2"
+	"github.com/nats-io/nkeys"
 	"github.com/skeeeon/pb-nats/internal/nkey"
 	pbtypes "github.com/skeeeon/pb-nats/internal/types"
 )
@@ -153,6 +154,50 @@ func (g *Generator) GenerateUserJWT(user *pbtypes.NatsUserRecord, account *pbtyp
 	}
 
 	return jwtValue, nil
+}
+
+// MaxRoleJWTSize is the largest user JWT, in bytes, that a role alone may produce.
+//
+// nats-server 2.15.4 takes a 64 KB CONNECT line in operator mode, so this is a
+// choice and not the server's limit. It is the control line older servers allow,
+// and a role that outgrows it almost always needs a wildcard. Raising it is safe
+// as long as a user's own permissions still fit on top: see userJWTMaxLength in
+// the collections package.
+const MaxRoleJWTSize = 4096
+
+// RoleJWTSize returns the size of the JWT this role gives a user that has no
+// permissions of its own. It signs a real one with throwaway keys, because the
+// size depends on how the claims encode and not on the length of the subjects.
+func (g *Generator) RoleJWTSize(role *pbtypes.RoleRecord) (int, error) {
+	accountKP, err := nkeys.CreateAccount()
+	if err != nil {
+		return 0, fmt.Errorf("failed to create sample account key: %w", err)
+	}
+	accountPub, err := accountKP.PublicKey()
+	if err != nil {
+		return 0, fmt.Errorf("failed to read sample account key: %w", err)
+	}
+	userKP, err := nkeys.CreateUser()
+	if err != nil {
+		return 0, fmt.Errorf("failed to create sample user key: %w", err)
+	}
+	userPub, err := userKP.PublicKey()
+	if err != nil {
+		return 0, fmt.Errorf("failed to read sample user key: %w", err)
+	}
+
+	claims := jwt.NewUserClaims(userPub)
+	claims.IssuerAccount = accountPub
+	if err := g.applyPermissions(claims, &pbtypes.NatsUserRecord{}, &pbtypes.AccountRecord{}, role); err != nil {
+		return 0, fmt.Errorf("failed to apply permissions: %w", err)
+	}
+	g.applyRoleLimits(claims, role)
+
+	token, err := claims.Encode(accountKP)
+	if err != nil {
+		return 0, fmt.Errorf("failed to encode sample user JWT: %w", err)
+	}
+	return len(token), nil
 }
 
 // GenerateCredsFile generates a complete .creds file for NATS client connection.

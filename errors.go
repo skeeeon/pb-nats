@@ -64,6 +64,12 @@ var (
 	ErrPublicKeyWithoutSeed = pbtypes.ErrPublicKeyWithoutSeed
 )
 
+// Role errors, returned (wrapped in a 400) by a save. Match with errors.Is.
+var (
+	ErrRoleTooLarge = pbtypes.ErrRoleTooLarge
+	ErrRoleInvalid  = pbtypes.ErrRoleInvalid
+)
+
 // Hosted NATS errors, returned (wrapped in a 400) by a save. Match with errors.Is.
 var (
 	ErrNotSupportedHosted = pbtypes.ErrNotSupportedHosted

@@ -46,6 +46,9 @@ func (cm *Manager) InitializeCollections() error {
 	if err := cm.ensureUserPermissionFields(); err != nil {
 		return fmt.Errorf("failed to ensure user permission fields: %w", err)
 	}
+	if err := cm.ensureUserJWTFieldSizes(); err != nil {
+		return fmt.Errorf("failed to widen user JWT fields: %w", err)
+	}
 	if err := cm.ensureUserRevokeField(); err != nil {
 		return fmt.Errorf("failed to ensure user revoke field: %w", err)
 	}
@@ -334,11 +337,11 @@ func (cm *Manager) createUsersCollection() error {
 		Name: "role_id", Required: true, MaxSelect: 1,
 		CollectionId: rolesCollection.Id, CascadeDelete: false,
 	})
-	collection.Fields.Add(&core.TextField{Name: "jwt", Max: 5000})
+	collection.Fields.Add(&core.TextField{Name: "jwt", Max: userJWTMaxLength})
 	// creds_file is intentionally visible and stored unencrypted (even when at-rest
 	// encryption is enabled): it is the API-downloadable credential for NATS clients
 	// and is the only secret deliberately exposed through the API.
-	collection.Fields.Add(&core.TextField{Name: "creds_file", Max: 10000})
+	collection.Fields.Add(&core.TextField{Name: "creds_file", Max: userCredsMaxLength})
 	collection.Fields.Add(&core.BoolField{Name: "bearer_token"})
 	collection.Fields.Add(deviceKeyField())
 	collection.Fields.Add(&core.DateField{Name: "jwt_expires_at"})
@@ -599,6 +602,38 @@ func (cm *Manager) ensureUserPermissionFields() error {
 	collection.Fields.Add(&core.JSONField{Name: "publish_deny_permissions", Required: false, MaxSize: 5000})
 	collection.Fields.Add(&core.JSONField{Name: "subscribe_deny_permissions", Required: false, MaxSize: 5000})
 
+	return cm.app.Save(collection)
+}
+
+// userJWTMaxLength fits a role at jwt.MaxRoleJWTSize plus the user's own four
+// permission fields filled to their 5,000 bytes with ordinary subjects. The
+// claims write ">" as six characters, and base64 adds a third. It stays under the 64 KB CONNECT line that
+// nats-server allows in operator mode. TestLargestUserJWTFits keeps the sum true.
+// A creds file is the JWT, the seed and some fixed text.
+const (
+	userJWTMaxLength   = 60000
+	userCredsMaxLength = 62000
+)
+
+// ensureUserJWTFieldSizes widens jwt and creds_file on an existing nats_users
+// collection. They were 5,000 and 10,000, and a JWT over that was not saved: the
+// user kept its old one, with only a log line.
+func (cm *Manager) ensureUserJWTFieldSizes() error {
+	collection, err := cm.app.FindCollectionByNameOrId(cm.options.UserCollectionName)
+	if err != nil {
+		return nil // Collection doesn't exist yet; createUsersCollection will handle it
+	}
+
+	changed := false
+	for name, max := range map[string]int{"jwt": userJWTMaxLength, "creds_file": userCredsMaxLength} {
+		if f, ok := collection.Fields.GetByName(name).(*core.TextField); ok && f.Max < max {
+			f.Max = max
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
 	return cm.app.Save(collection)
 }
 
